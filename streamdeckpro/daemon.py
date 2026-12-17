@@ -2,12 +2,14 @@
 
 import sys
 import time
+import threading
 import logging
 from io import BytesIO
 
 from PIL import Image  # noqa: F401 (kept for parity / future use)
 
 from . import config
+from .appswitch import watch_pages
 from . import rendering
 from . import actions
 from .logging_setup import setup_logging
@@ -15,6 +17,8 @@ from .device import DeviceConnection
 from .events import EventDispatcher
 from .watcher import FileWatcher
 from .profiles import ProfileManager
+from .effects import Effects
+from .autostart import AutostartManager
 
 
 class StreamDeckDaemon:
@@ -23,50 +27,90 @@ class StreamDeckDaemon:
     def __init__(self):
         self.config = config
         self.paths = ProfileManager(config)
+        self.effects = Effects(config.SDP_HOME)
+        self.base_images = {}
+        self.sent_images = {}
         self.running = False
 
         self.device = DeviceConnection(config)
         self.events = EventDispatcher(self.paths, actions.execute_script)
         self.watcher = FileWatcher(self.paths, self.device, redraw=self.redraw_all)
+        self.autostart = AutostartManager(config)
 
         self.last_device_check = 0
         self.device_check_interval = 2.0
 
     # --- rendering -----------------------------------------------------------
 
-    def redraw_all(self):
-        self.update_all_buttons()
-        self.update_touchscreen()
+    def redraw_all(self, targets=None, *, animation=False):
+        """Redraw everything, or only the named targets ('button-N' / 'touch-N')."""
+        if not animation:
+            if targets is None:
+                self.base_images.clear()
+            else:
+                for name in targets:
+                    self.base_images.pop(int(name.split('-')[1]) if name.startswith('button-') else 0, None)
+        if targets is None:
+            self.update_all_buttons()
+            self.update_touchscreen()
+            return
 
-    def update_all_buttons(self):
+        touch_changed = False
+        for name in sorted(targets):
+            kind, _, num = name.partition('-')
+            if kind == 'button':
+                self.update_button(int(num))
+            elif kind == 'touch':
+                touch_changed = True
+        if touch_changed:
+            self.update_touchscreen()  # the strip is one image
+
+    def _usb_error(self, e):
+        """Flag the device as disconnected if e looks like a USB/HID failure."""
+        if self.device.device_connected and any(s in str(e).lower() for s in ("hid", "device", "usb")):
+            logging.warning("USB communication error detected - device may be disconnected")
+            self.device.device_connected = False
+
+    def update_button(self, button_num):
+        """Render and push one button. Returns False if the device write failed."""
         deck = self.device.deck
         profile = self.device.device_profile
 
         if not deck or not hasattr(deck, 'set_key_image'):
-            return
-        if not profile or profile['buttons'] == 0:
-            return
+            return True
+        if not profile or button_num > min(deck.key_count(), profile['buttons']):
+            return True
 
         try:
-            key_count = min(deck.key_count(), profile['buttons'])
-            for key in range(key_count):
-                button_num = key + 1
-                img = rendering.render_button(button_num, self.paths.BUTTONS_DIR, self.device.get_button_size())
-
-                buf = BytesIO()
-                img.save(buf, format='JPEG', quality=95)
-
-                try:
-                    deck.set_key_image(key, buf.getvalue())
-                except Exception as e:
-                    logging.error(f"Error setting button {button_num} image: {e}")
-                    if self.device.device_connected and ("hid" in str(e).lower() or "device" in str(e).lower() or "usb" in str(e).lower()):
-                        logging.warning("USB communication error detected - device may be disconnected")
-                        self.device.device_connected = False
-                    raise
+            if button_num not in self.base_images:
+                self.base_images[button_num] = rendering.render_button(
+                    button_num, self.paths.BUTTONS_DIR, self.device.get_button_size())
+            img = self.effects.paint(self.base_images[button_num], button_num)
+            buf = BytesIO()
+            img.save(buf, format='JPEG', quality=95)
         except Exception as e:
-            logging.error(f"Error updating buttons: {e}")
-            self.device.device_connected = False
+            logging.error(f"Error rendering button {button_num}: {e}")
+            return True  # bad image file, not a device problem
+
+        try:
+            data = buf.getvalue()
+            if self.sent_images.get(button_num) != data:
+                deck.set_key_image(button_num - 1, data)
+                self.sent_images[button_num] = data
+        except Exception as e:
+            logging.error(f"Error setting button {button_num} image: {e}")
+            self._usb_error(e)
+            return False
+        return True
+
+    def update_all_buttons(self):
+        profile = self.device.device_profile
+        if not profile:
+            return
+
+        for button_num in range(1, profile['buttons'] + 1):
+            if not self.update_button(button_num):
+                break  # device write failed; reconnect logic takes over
 
     def update_touchscreen(self):
         deck = self.device.deck
@@ -82,23 +126,33 @@ class StreamDeckDaemon:
         ts_height = ts['height']
         zone_size = self.device.get_touch_zone_size()
 
-        img = rendering.compose_touchscreen(
-            self.events.touch_zones, self.paths.TOUCH_DIR, ts_width, ts_height, zone_size
-        )
-
         try:
+            if 0 not in self.base_images:
+                self.base_images[0] = rendering.compose_touchscreen(
+                    self.events.touch_zones, self.paths.TOUCH_DIR, ts_width, ts_height, zone_size,
+                    navigation=self.paths.page_settings() if len(self.paths.list_profiles()) > 1 else None,
+                )
+            img = self.effects.paint(self.base_images[0], 0)
             buf = BytesIO()
             img.save(buf, format='JPEG', quality=95)
-            deck.set_touchscreen_image(buf.getvalue(), 0, 0, ts_width, ts_height)
+        except Exception as e:
+            logging.error(f"Error rendering touchscreen: {e}")
+            return  # bad image file, not a device problem
+
+        try:
+            data = buf.getvalue()
+            if self.sent_images.get(0) != data:
+                deck.set_touchscreen_image(data, 0, 0, ts_width, ts_height)
+                self.sent_images[0] = data
         except Exception as e:
             logging.error(f"Error updating touchscreen: {e}")
-            if self.device.device_connected and ("hid" in str(e).lower() or "device" in str(e).lower() or "usb" in str(e).lower()):
-                logging.warning("USB communication error detected - device may be disconnected")
-                self.device.device_connected = False
+            self._usb_error(e)
 
     # --- connection ----------------------------------------------------------
 
     def _after_connect(self):
+        self.base_images.clear()
+        self.sent_images.clear()
         self.events.setup_touch_zones(self.device.device_profile)
 
     def connect(self):
@@ -156,8 +210,14 @@ class StreamDeckDaemon:
         logging.info("=" * 60)
         logging.info("")
 
+        self.autostart.start()
+        threading.Thread(target=watch_pages, args=(self.paths, lambda: self.running), daemon=True).start()
+
+        sample_start = None
+        sampled_frames = 0
         try:
             while self.running:
+                started = time.monotonic()
                 current_time = time.time()
 
                 if current_time - self.last_device_check >= self.device_check_interval:
@@ -175,6 +235,10 @@ class StreamDeckDaemon:
                                 pass
                             self.device.deck = None
 
+                    if self.device.device_connected and device_present and not self.device.reader_alive():
+                        logging.warning("Input reader stopped - reconnecting")
+                        self.device.device_connected = False
+
                     if not self.device.device_connected and device_present:
                         logging.info("Device detected - attempting reconnection...")
                         if self.attempt_reconnect():
@@ -186,6 +250,21 @@ class StreamDeckDaemon:
                     else:
                         time.sleep(1.0)
                         continue
+
+                try:
+                    if self.effects.tick(self.device.device_profile if self.device.deck else None, time.monotonic()):
+                        self.redraw_all(animation=True)
+                        if self.effects.last_frame is not None and sampled_frames < 60:
+                            if sample_start is None:
+                                sample_start = started
+                            sampled_frames += 1
+                            if sampled_frames == 60:
+                                logging.info("Animation output averaged %.1f FPS over 60 frames",
+                                             59 / (started - sample_start))
+                    if self.effects.last_frame is None and sampled_frames < 60:
+                        sample_start, sampled_frames = None, 0
+                except Exception:
+                    logging.exception("Display effects unavailable")
 
                 try:
                     if self.watcher.check_for_file_changes():
@@ -203,10 +282,13 @@ class StreamDeckDaemon:
                 except Exception as e:
                     logging.error(f"Error checking profile: {e}")
 
-                time.sleep(0.5)
+                time.sleep(max(.001, self.effects.interval - (time.monotonic() - started)))
         except KeyboardInterrupt:
             logging.info("Shutting down...")
         finally:
+            self.effects.close()
+            self.running = False
+            self.autostart.stop()
             if self.device.deck:
                 try:
                     self.device.deck.reset()

@@ -161,6 +161,12 @@ class DeviceConnection:
             logging.debug(f"Device connection check failed: {e}")
             return False
 
+    def reader_alive(self):
+        """False once the library's input thread has died (USB reset on resume,
+        or an exception in a callback). The deck then shows images but ignores input."""
+        thread = getattr(self.deck, 'read_thread', None)
+        return thread is None or thread.is_alive()
+
     def check_device_presence(self):
         """Check if any Stream Deck device is present via USB enumeration"""
         try:

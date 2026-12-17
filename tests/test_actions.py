@@ -62,3 +62,10 @@ def test_sdp_home_exported_to_child(tmp_path, monkeypatch):
     actions.execute_script(script, "x")
 
     assert captured["env"].get("SDP_HOME") == str(config.SDP_HOME)
+
+
+def test_windows_uses_configured_bash(tmp_path, monkeypatch):
+    monkeypatch.setattr(actions.sys, 'platform', 'win32')
+    monkeypatch.setenv('SDP_BASH', 'C:/Git/bin/bash.exe')
+    path = tmp_path / 'test script.sh'
+    assert actions.script_command(path) == ['C:/Git/bin/bash.exe', path.as_posix()]

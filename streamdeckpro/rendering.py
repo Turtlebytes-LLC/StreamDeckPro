@@ -3,8 +3,12 @@
 Free functions taking explicit args (dirs, sizes) instead of daemon state.
 """
 
+import json
 import logging
+import re
+import sys
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -17,6 +21,13 @@ except ImportError:
 
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+
+if sys.platform == 'darwin':
+    FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+    FONT_REGULAR = "/System/Library/Fonts/Supplemental/Arial.ttf"
+elif sys.platform == 'win32':
+    FONT_BOLD, FONT_REGULAR = 'arialbd.ttf', 'arial.ttf'
 
 
 def load_svg_image(svg_path, target_width, target_height, icon_color="#FFFFFF", bg_color="#000000"):
@@ -206,15 +217,44 @@ def load_font_size_for_button(button_num, buttons_dir):
     return 24
 
 
+def text_tile(label, size, position, fontsize):
+    """Use the entire key when there's no underlying artwork."""
+    w, h = size
+    image = Image.new('RGB', size, '#111f30')
+    draw = ImageDraw.Draw(image)
+    for px in range(min(fontsize, h // 3), 8, -1):
+        try:
+            font = ImageFont.truetype(FONT_BOLD, px)
+        except OSError:
+            font = ImageFont.load_default()
+        lines = label.splitlines() if '\n' in label else wrap_text(label, font, w - 12)
+        if (' '.join(lines) == ' '.join(label.split()) and
+                len(lines) <= 2 and all(font.getlength(line) <= w - 12 for line in lines)):
+            break
+    lines = lines[:2]
+    step = px + 4
+    top = {'top': 6, 'bottom': h - len(lines) * step - 6}.get(position, (h - len(lines) * step) // 2)
+    mark = h - 9 if position == 'top' else 6
+    draw.rounded_rectangle((w // 3, mark, w * 2 // 3, mark + 3), 2, fill='#68c9fa')
+    for i, line in enumerate(lines):
+        draw.text((w // 2, top + i * step + step // 2), line, font=font, fill='#edf7ff', anchor='mm')
+    return image
+
+
 def render_button(button_num, buttons_dir, button_size):
     """Render a button with image and optional text label"""
-    img = load_image_for_button(button_num, buttons_dir, button_size)
     btn_w, btn_h = button_size
 
     label = load_label_for_button(button_num, buttons_dir)
     if label:
         position = load_text_position_for_button(button_num, buttons_dir)
         fontsize = load_font_size_for_button(button_num, buttons_dir)
+        if not any((buttons_dir / f'button-{button_num}.{ext}').exists()
+                   for ext in ('svg', 'png', 'jpg', 'jpeg', 'gif', 'webp')):
+            return text_tile(label, button_size, position, fontsize)
+
+    img = load_image_for_button(button_num, buttons_dir, button_size)
+    if label:
         draw = ImageDraw.Draw(img)
         try:
             font = ImageFont.truetype(FONT_BOLD, fontsize)
@@ -315,7 +355,73 @@ def load_font_size_for_touch_zone(zone_name, touch_dir):
     return 28
 
 
-def compose_touchscreen(touch_zones, touch_dir, ts_width, ts_height, zone_size):
+try:
+    SWIPE_LABELS = json.loads(Path(__file__).with_name("swipe_labels.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    SWIPE_LABELS = {}
+
+
+def swipe_label(script):
+    """Read an optional # Swipe: caption without running the action."""
+    try:
+        lines = script.read_text(encoding='utf-8', errors='replace').splitlines()
+        caption = script.with_suffix('.txt')
+        if caption.exists():
+            return caption.read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return ''
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith('# Swipe:'):
+            return line[8:].strip()
+        if line and not line.startswith('#'):
+            profile = re.match(r'google-chrome --profile-directory="(Profile \d+)"', line)
+            if profile:
+                return profile.group(1)
+            for command, label in SWIPE_LABELS.items():
+                if line == command or line.startswith(command + ' '):
+                    return label
+            return 'Custom'
+    return ''
+
+
+def draw_swipe_hints(img, touch_dir, name, x, width, height, overrides):
+    if width < 150 or height < 75:
+        return
+    draw = ImageDraw.Draw(img)
+    try:
+        fonts = [ImageFont.truetype(FONT_BOLD, size) for size in (14, 13, 12, 11)]
+    except OSError:
+        fonts = [ImageFont.load_default()]
+    inset = False
+    for direction, arrow, right, bottom in (
+        ('left', '←', False, False), ('right', '→', True, False),
+        ('up', '↑', False, True), ('down', '↓', True, True),
+    ):
+        label = overrides.get(direction) or swipe_label(touch_dir / f'{name}-swipe-{direction}.sh')
+        if not label:
+            continue
+        if not inset:
+            content = img.crop((x, 0, x + width, height))
+            content.thumbnail((width, height - 42))
+            draw.rectangle((x, 0, x + width - 1, height - 1), fill='#101c2b')
+            img.paste(content, (x + (width - content.width) // 2, 21))
+            inset = True
+        for font in fonts:
+            if font.getlength(f'{arrow} {label}') <= width // 2 - 7:
+                break
+        else:
+            label = 'Custom'
+        start = x + (width // 2 if right else 3)
+        end = start + width // 2 - 4
+        y = height - 21 if bottom else 0
+        draw.rectangle((start, y, end, y + 20), fill='#101c2b')
+        color = '#ffac94' if label in ('Shut down', 'Suspend') else '#a6e2ff'
+        draw.text(((start + end) // 2, y + 10), f'{arrow} {label}', font=font,
+                  fill=color, anchor='mm')
+
+
+def compose_touchscreen(touch_zones, touch_dir, ts_width, ts_height, zone_size, navigation=None):
     """Compose the single strip image for all touchscreen zones."""
     zone_w, zone_h = zone_size
     img = Image.new('RGB', (ts_width, ts_height), color='#0a0a0a')
@@ -332,8 +438,8 @@ def compose_touchscreen(touch_zones, touch_dir, ts_width, ts_height, zone_size):
 
             script = touch_dir / f"{zone_name}.sh"
             if script.exists():
-                color = '#1a3a2a'
-                text_color = '#00ff88'
+                color = '#16304a'
+                text_color = '#edf7ff'
             else:
                 color = '#1a1a1a'
                 text_color = '#666666'
@@ -383,6 +489,13 @@ def compose_touchscreen(touch_zones, touch_dir, ts_width, ts_height, zone_size):
     for i, zone in enumerate(touch_zones):
         x = zone['x']
 
+        overrides = {}
+        if navigation is not None and i in (0, len(touch_zones) - 1):
+            direction = 'right' if i == 0 else 'left'
+            mode = navigation.get(direction, 'next' if i == 0 else 'previous')
+            if mode in ('next', 'previous'):
+                overrides[direction] = 'Next page' if mode == 'next' else 'Prev page'
+        draw_swipe_hints(img, touch_dir, zone['name'], x, zone_w, ts_height, overrides)
         if i > 0:
             draw.line([(x, 0), (x, ts_height)], fill='#000000', width=4)
 

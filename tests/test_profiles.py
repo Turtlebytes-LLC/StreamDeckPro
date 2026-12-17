@@ -87,3 +87,57 @@ def test_switch_reflects_immediately(pm, tmp_path):
     assert pm.BUTTONS_DIR == tmp_path / "buttons"
     (tmp_path / ".profile").write_text("gaming")
     assert pm.DIALS_DIR == tmp_path / "profiles" / "gaming" / "dials"
+
+
+def test_navigation_follows_saved_order_and_wraps(pm, tmp_path):
+    for page in ['term', 'dev']:
+        (tmp_path / 'profiles' / page).mkdir(parents=True)
+    (tmp_path / '.deck-pages.json').write_text(
+        '{"order":["term","gone","default","dev"],"right":"next","left":"previous"}')
+    assert pm.navigate('right')
+    assert pm.active_profile_name() == 'dev'
+    assert pm.navigate('right')
+    assert pm.active_profile_name() == 'term'
+    assert pm.navigate('left')
+    assert pm.active_profile_name() == 'dev'
+
+
+def test_explicit_script_mode(pm, tmp_path):
+    (tmp_path / ".deck-pages.json").write_text('{"right":"script"}')
+    assert not pm.navigate('right')
+
+
+def test_navigation_defaults(pm, tmp_path):
+    for name in ['a', 'b']:
+        (tmp_path / 'profiles' / name).mkdir(parents=True)
+    assert pm.navigate('left')
+    assert pm.active_profile_name() == 'b'
+    assert pm.navigate('right')
+    assert pm.active_profile_name() == 'default'
+
+
+def test_group_link_is_live_and_unlock_restores_page(pm, tmp_path):
+    page = tmp_path / 'profiles' / 'work'
+    (page / 'touchscreen').mkdir(parents=True)
+    (tmp_path / 'touchscreen').mkdir()
+    (page / 'touchscreen/touch-2.sh').write_text('private')
+    (tmp_path / '.profile').write_text('work')
+    marker = page / '.link-touchscreen'
+    marker.write_text('default')
+    assert pm.TOUCH_DIR == tmp_path / 'touchscreen'
+    assert pm.BUTTONS_DIR == page / 'buttons'
+    assert pm.DIALS_DIR == page / 'dials'
+    marker.unlink()
+    assert (pm.TOUCH_DIR / 'touch-2.sh').read_text() == 'private'
+
+
+def test_group_link_follows_named_sources_and_ignores_cycles(pm, tmp_path):
+    for name in ['work', 'music']:
+        (tmp_path / 'profiles' / name / 'dials').mkdir(parents=True)
+    (tmp_path / '.profile').write_text('work')
+    (tmp_path / 'profiles/work/.link-dials').write_text('music')
+    assert pm.DIALS_DIR == tmp_path / 'profiles/music/dials'
+    (tmp_path / 'profiles/music/.link-dials').write_text('work')
+    assert pm.DIALS_DIR == tmp_path / 'profiles/work/dials'
+    (tmp_path / 'profiles/work/.link-dials').write_text('../')
+    assert pm.DIALS_DIR == tmp_path / 'profiles/work/dials'

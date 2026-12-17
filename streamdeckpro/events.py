@@ -22,26 +22,18 @@ class EventDispatcher:
         self.dial_longpress_timers = {}
         self.dial_longpress_triggered = {}
 
-        self.touch_press_times = {}
-        self.touch_longpress_timers = {}
-        self.touch_longpress_triggered = {}
-
         self.button_press_times = {}
         self.button_longpress_timers = {}
         self.button_longpress_triggered = {}
 
-        self.last_swipe_time = 0
-        self.swipe_debounce_delay = 0.3
         self.swipe_in_progress = False
         self.swipe_start_x = 0
         self.swipe_start_y = 0
         self.swipe_end_x = 0
         self.swipe_end_y = 0
-        self.swipe_min_x = 0
-        self.swipe_max_x = 0
         self.swipe_last_event_time = 0
         self.swipe_reset_timeout = 1.0
-        self.swipe_min_distance = 30
+        self.swipe_min_distance = 60  # px; below this a drag is treated as a tap, not a swipe
         self.swipe_completion_timer = None
 
     def setup_touch_zones(self, device_profile):
@@ -161,14 +153,6 @@ class EventDispatcher:
 
     # --- touchscreen ---------------------------------------------------------
 
-    def trigger_touch_longpress(self, zone_name):
-        if zone_name in self.touch_press_times and not self.touch_longpress_triggered.get(zone_name, False):
-            script = self.config.TOUCH_DIR / f"{zone_name}-longpress.sh"
-            press_duration = time.time() - self.touch_press_times[zone_name]
-            logging.info(f"Touchscreen zone {zone_name} long pressed ({press_duration:.2f}s)")
-            self.run(script, f"{zone_name.replace('-', ' ').title()} Long Press")
-            self.touch_longpress_triggered[zone_name] = True
-
     def touchscreen_callback(self, deck, event_type, value):
         event_name = event_type.name if hasattr(event_type, 'name') else str(event_type)
         current_time = time.time()
@@ -182,48 +166,12 @@ class EventDispatcher:
                 self.swipe_in_progress = True
                 self.swipe_start_x = value.get('x', 0)
                 self.swipe_start_y = value.get('y', 0)
-                self.swipe_min_x = self.swipe_start_x
-                self.swipe_max_x = self.swipe_start_x
-
-                x = self.swipe_start_x
-                for zone in self.touch_zones:
-                    if zone['x'] <= x < zone['x'] + zone['width']:
-                        zone_name = zone['name']
-                        if zone_name in self.touch_longpress_timers:
-                            self.touch_longpress_timers[zone_name].cancel()
-                        self.touch_press_times[zone_name] = current_time
-                        self.touch_longpress_triggered[zone_name] = False
-                        timer = threading.Timer(0.5, self.trigger_touch_longpress, args=(zone_name,))
-                        timer.daemon = True
-                        timer.start()
-                        self.touch_longpress_timers[zone_name] = timer
-                        break
 
             current_x = value.get('x', 0)
             current_x_out = value.get('x_out', current_x)
             self.swipe_end_x = current_x_out
             self.swipe_end_y = value.get('y_out', value.get('y', 0))
             self.swipe_last_event_time = current_time
-
-            self.swipe_min_x = min(self.swipe_min_x, current_x, current_x_out)
-            self.swipe_max_x = max(self.swipe_max_x, current_x, current_x_out)
-
-            dx = self.swipe_end_x - self.swipe_start_x
-            dy = self.swipe_end_y - self.swipe_start_y
-
-            if abs(dx) > self.swipe_min_distance or abs(dy) > self.swipe_min_distance:
-                for zone in self.touch_zones:
-                    x = self.swipe_start_x
-                    if zone['x'] <= x < zone['x'] + zone['width']:
-                        zone_name = zone['name']
-                        if zone_name in self.touch_longpress_timers:
-                            self.touch_longpress_timers[zone_name].cancel()
-                            del self.touch_longpress_timers[zone_name]
-                        if zone_name in self.touch_press_times:
-                            del self.touch_press_times[zone_name]
-                        if zone_name in self.touch_longpress_triggered:
-                            del self.touch_longpress_triggered[zone_name]
-                        break
 
             if self.swipe_completion_timer:
                 self.swipe_completion_timer.cancel()
@@ -232,125 +180,77 @@ class EventDispatcher:
             self.swipe_completion_timer.start()
             return
 
-        if event_name == "SHORT":
-            x = value.get('x', 0)
-
-            if self.swipe_completion_timer:
-                self.swipe_completion_timer.cancel()
-                self.swipe_completion_timer = None
-
-            if self.swipe_in_progress:
-                dx = self.swipe_end_x - self.swipe_start_x
-                dy = self.swipe_end_y - self.swipe_start_y
-                zones_crossed = abs(dx) / 200.0
-
-                logging.debug(f"Touch released: dx={dx}, dy={dy}, zones={zones_crossed:.1f}")
-
-                if abs(dx) > self.swipe_min_distance or abs(dy) > self.swipe_min_distance:
-                    self._execute_swipe(dx, dy, zones_crossed)
-                    self.swipe_in_progress = False
-                    return
-
-                self.swipe_in_progress = False
-
-            for zone in self.touch_zones:
-                if zone['x'] <= x < zone['x'] + zone['width']:
-                    zone_name = zone['name']
-                    if zone_name in self.touch_longpress_timers:
-                        self.touch_longpress_timers[zone_name].cancel()
-                        del self.touch_longpress_timers[zone_name]
-                    longpress_was_triggered = self.touch_longpress_triggered.get(zone_name, False)
-                    if zone_name in self.touch_press_times:
-                        del self.touch_press_times[zone_name]
-                    if zone_name in self.touch_longpress_triggered:
-                        del self.touch_longpress_triggered[zone_name]
-                    if not longpress_was_triggered:
-                        script = self.config.TOUCH_DIR / f"{zone_name}.sh"
-                        logging.info(f"Tap on {zone_name}")
-                        self.run(script, f"{zone_name.replace('-', ' ').title()} Tap")
-                    break
-
-        elif event_name == "LONG":
-            x = value.get('x', 0)
-
-            if self.swipe_completion_timer:
-                self.swipe_completion_timer.cancel()
-                self.swipe_completion_timer = None
-
-            self.swipe_in_progress = False
-
-            for zone in self.touch_zones:
-                if zone['x'] <= x < zone['x'] + zone['width']:
-                    zone_name = zone['name']
-                    if zone_name in self.touch_longpress_timers:
-                        self.touch_longpress_timers[zone_name].cancel()
-                        del self.touch_longpress_timers[zone_name]
-                    longpress_was_triggered = self.touch_longpress_triggered.get(zone_name, False)
-                    if zone_name in self.touch_press_times:
-                        del self.touch_press_times[zone_name]
-                    if zone_name in self.touch_longpress_triggered:
-                        del self.touch_longpress_triggered[zone_name]
-                    if not longpress_was_triggered:
-                        script = self.config.TOUCH_DIR / f"{zone_name}-longpress.sh"
-                        logging.info(f"Long press on {zone_name}")
-                        self.run(script, f"{zone_name.replace('-', ' ').title()} Long Press")
-                    break
+        if event_name not in ("SHORT", "LONG"):
+            return
+        if self.swipe_completion_timer:
+            self.swipe_completion_timer.cancel()
+            self.swipe_completion_timer = None
+        if event_name == "SHORT" and self._complete_swipe():
+            return
+        self.swipe_in_progress = False
+        x = value.get('x', 0)
+        for zone in self.touch_zones:
+            if zone['x'] <= x < zone['x'] + zone['width']:
+                title = zone['name'].replace('-', ' ').title()
+                suffix, gesture = ('-longpress', 'Long Press') if event_name == "LONG" else ('', 'Tap')
+                self.run(self.config.TOUCH_DIR / f"{zone['name']}{suffix}.sh", f"{title} {gesture}")
+                break
 
     def _complete_swipe(self):
         if not self.swipe_in_progress:
-            return
-
-        dx = self.swipe_end_x - self.swipe_start_x
-        dy = self.swipe_end_y - self.swipe_start_y
-        total_span = self.swipe_max_x - self.swipe_min_x
-        zones_crossed = total_span / 200.0
-
-        if total_span > self.swipe_min_distance or abs(dy) > self.swipe_min_distance:
-            self._execute_swipe(dx, dy, zones_crossed)
-
+            return False
         self.swipe_in_progress = False
         self.swipe_completion_timer = None
+        dx = self.swipe_end_x - self.swipe_start_x
+        dy = self.swipe_end_y - self.swipe_start_y
+        # Allow a shorter downward stroke only for the media action.
+        # Never lower the threshold on another zone or a reassigned script.
+        if 35 <= dy <= self.swipe_min_distance and dy > 1.5 * abs(dx):
+            for zone in self.touch_zones:
+                if zone['x'] <= self.swipe_start_x < zone['x'] + zone['width']:
+                    script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-down.sh"
+                    try:
+                        if b'/sdp-media.sh" play-pause' in script.read_bytes():
+                            self._execute_swipe(dx, dy)
+                            return True
+                    except OSError:
+                        pass
+                    break
+        if max(abs(dx), abs(dy)) <= self.swipe_min_distance:
+            return False
+        self._execute_swipe(dx, dy)
+        return True
 
-    def _execute_swipe(self, dx, dy, zones_crossed):
+    def _execute_swipe(self, dx, dy):
+        # A near diagonal is too ambiguous for a shortcut, including at the edges.
+        if max(abs(dx), abs(dy)) <= 1.25 * min(abs(dx), abs(dy)):
+            return
         start_x = self.swipe_start_x
 
-        ts_width = 800
-        if self.device_profile and self.device_profile.get('touchscreen'):
-            ts_width = self.device_profile['touchscreen']['width']
-
-        edge_threshold = ts_width // 10
-        is_edge_swipe_right = start_x < edge_threshold and dx > 50
-        is_edge_swipe_left = start_x > (ts_width - edge_threshold) and dx < -50
-
-        if is_edge_swipe_right:
-            script = self.config.TOUCH_DIR / "longswipe-right.sh"
-            logging.info("Long swipe right (from left edge)")
-            self.run(script, "Long Swipe Right")
-        elif is_edge_swipe_left:
-            script = self.config.TOUCH_DIR / "longswipe-left.sh"
-            logging.info("Long swipe left (from right edge)")
-            self.run(script, "Long Swipe Left")
+        if not self.touch_zones:
+            return
+        horizontal = abs(dx) > abs(dy)
+        if horizontal:
+            direction = 'right' if dx > 0 else 'left'
         else:
-            x = self.swipe_start_x
-            for zone in self.touch_zones:
-                if zone['x'] <= x < zone['x'] + zone['width']:
-                    zone_title = zone['name'].replace('-', ' ').title()
-                    if abs(dx) > abs(dy):
-                        if dx > 0:
-                            script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-right.sh"
-                            logging.info(f"Swipe right in {zone['name']}")
-                            self.run(script, f"{zone_title} Swipe Right")
-                        else:
-                            script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-left.sh"
-                            logging.info(f"Swipe left in {zone['name']}")
-                            self.run(script, f"{zone_title} Swipe Left")
-                    else:
-                        if dy > 0:
-                            script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-down.sh"
-                            logging.info(f"Swipe down in {zone['name']}")
-                            self.run(script, f"{zone_title} Swipe Down")
-                        else:
-                            script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-up.sh"
-                            logging.info(f"Swipe up in {zone['name']}")
-                            self.run(script, f"{zone_title} Swipe Up")
-                    break
+            direction = 'down' if dy > 0 else 'up'
+
+        first, last = self.touch_zones[0], self.touch_zones[-1]
+        # The Plus can report a full sweep after only 70 pixels.
+        outer = first if dx > 0 else last
+        inward = outer['x'] <= start_x < outer['x'] + outer['width']
+        if horizontal and first != last and inward:
+            if hasattr(self.config, 'navigate') and self.config.navigate(direction):
+                logging.info("Page swipe %s: x=%d to %d", direction, start_x, start_x + dx)
+                return
+            if abs(dx) >= outer['width']:
+                self.run(self.config.TOUCH_DIR / f"longswipe-{direction}.sh", f"Long Swipe {direction.title()}")
+                return
+
+        logging.info("Local swipe %s: x=%d to %d", direction, start_x, start_x + dx)
+        for zone in self.touch_zones:
+            if zone['x'] <= start_x < zone['x'] + zone['width']:
+                title = zone['name'].replace('-', ' ').title()
+                script = self.config.TOUCH_DIR / f"{zone['name']}-swipe-{direction}.sh"
+                self.run(script, f"{title} Swipe {direction.title()}")
+                break

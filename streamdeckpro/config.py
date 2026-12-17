@@ -22,6 +22,10 @@ PROFILE_FILE = SDP_HOME / ".profile"
 BRIGHTNESS_FILE = SDP_HOME / ".brightness"
 DEVICE_INFO_FILE = SDP_HOME / ".device-info.json"
 
+# Long-running pollers the daemon owns: one script (with optional args) per line
+# in AUTOSTART_FILE, launched on start and terminated on shutdown.
+AUTOSTART_FILE = SDP_HOME / ".autostart"
+
 LOGS_DIR = SDP_HOME / "logs"
 LOG_FILE = LOGS_DIR / "daemon.log"
 

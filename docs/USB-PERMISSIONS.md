@@ -18,7 +18,7 @@ udev rules allow your regular user account to access Stream Deck devices automat
 Run the setup script:
 
 ```bash
-./setup-udev-rules.sh
+./install.sh udev
 ```
 
 This will:

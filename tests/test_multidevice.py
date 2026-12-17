@@ -1,8 +1,6 @@
 """Simulate non-Plus models through FakeDeck: the daemon must adapt, not crash.
 
-Zach has only a Stream Deck Plus, so these stand in for the hardware verify -
-they prove the dial-less / touchscreen-less code paths are skipped cleanly for
-Mini/MK.2/XL/Neo without a physical device.
+These tests exercise controls on Mini, MK.2, XL and Neo without physical devices.
 """
 
 from types import SimpleNamespace
@@ -90,3 +88,60 @@ def test_mini_renders_six_buttons_no_crash():
     d.update_all_buttons()      # must not raise
     assert len(d.device.deck.calls_named("set_key_image")) == 6
     assert d.device.device_connected is True
+
+
+# --- targeted redraw ---------------------------------------------------------
+
+def test_targeted_redraw_touches_only_named_button():
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+    d.redraw_all({"button-2"})
+    assert [args[0] for args in d.device.deck.calls_named("set_key_image")] == [1]
+    assert d.device.deck.calls_named("set_touchscreen_image") == []
+
+
+def test_targeted_redraw_touch_zone_sends_strip_once():
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+    d.events.setup_touch_zones(d.device.device_profile)
+    d.redraw_all({"touch-1", "touch-4"})
+    assert d.device.deck.calls_named("set_key_image") == []
+    assert len(d.device.deck.calls_named("set_touchscreen_image")) == 1
+
+
+def test_render_error_does_not_flag_disconnect(monkeypatch):
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+
+    def boom(*a, **k):
+        raise ValueError("bad device image")  # message contains 'device' on purpose
+
+    monkeypatch.setattr("streamdeckpro.daemon.rendering.render_button", boom)
+    d.update_all_buttons()
+    assert d.device.device_connected is True
+    assert d.device.deck.calls_named("set_key_image") == []
+
+
+def test_usb_write_error_flags_disconnect():
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+
+    def boom(key, image):
+        raise RuntimeError("No HID device.")
+
+    d.device.deck.set_key_image = boom
+    d.update_all_buttons()
+    assert d.device.device_connected is False
+
+
+# --- dead input reader -------------------------------------------------------
+
+def test_reader_alive_without_thread_attr():
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+    assert d.device.reader_alive() is True
+
+
+def test_reader_alive_false_when_thread_dead():
+    import threading
+    d = _daemon_with("Stream Deck Plus", 8, P["Stream Deck Plus"])
+    t = threading.Thread(target=lambda: None)
+    t.start()
+    t.join()
+    d.device.deck.read_thread = t
+    assert d.device.reader_alive() is False

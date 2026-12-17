@@ -5,17 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:;">
   <title>StreamDeckPro Configurator</title>
-  <!-- Tailwind CSS CDN for quick development -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Inter typeface -->
+  <!-- Tailwind runtime (vendored locally for offline use) -->
+  <script src="vendor/tailwind.min.js"></script>
+  <!-- Inter typeface (CDN, cosmetic; falls back to system sans offline) -->
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
-  <!-- CodeMirror for code editing -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/6.65.7/codemirror.min.css">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/shell/shell.min.js"></script>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/monokai.min.css">
+  <!-- CodeMirror 5 (vendored locally for offline use): core + shell mode + IDE addons -->
+  <link rel="stylesheet" href="vendor/codemirror/codemirror.min.css">
+  <link rel="stylesheet" href="vendor/codemirror/theme/monokai.min.css">
+  <link rel="stylesheet" href="vendor/codemirror/addon/lint/lint.min.css">
+  <link rel="stylesheet" href="vendor/codemirror/addon/hint/show-hint.min.css">
+  <script src="vendor/codemirror/codemirror.min.js"></script>
+  <script src="vendor/codemirror/mode/shell/shell.min.js"></script>
+  <script src="vendor/codemirror/addon/lint/lint.min.js"></script>
+  <script src="vendor/codemirror/addon/hint/show-hint.min.js"></script>
+  <script src="vendor/codemirror/addon/edit/closebrackets.min.js"></script>
+  <script src="vendor/codemirror/addon/edit/matchbrackets.min.js"></script>
+  <script src="vendor/codemirror/addon/selection/active-line.min.js"></script>
+  <script src="vendor/codemirror/addon/comment/comment.min.js"></script>
   <link rel="stylesheet" href="src/styles-v2.css">
+  <style>
+    /* Editor fills its modal region; output panel sits below it. */
+    #code-editor-modal .CodeMirror { height: 100%; font-size: 13px; }
+    #editor-output { scrollbar-width: thin; }
+    .CodeMirror-hints { z-index: 100; max-height: 18em; }
+  </style>
 </head>
 <body class="h-screen flex flex-col overflow-hidden select-none">
 
@@ -35,6 +49,7 @@
         <span class="dot"></span>
         <span id="device-status-text">Checking&hellip;</span>
       </div>
+      <button class="header-btn" id="studio-open">✦ Deck studio</button>
       <button id="settings-btn" class="header-btn" title="Settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>Settings</span>
@@ -49,20 +64,20 @@
   <div class="flex-1 flex overflow-hidden">
 
     <!-- Left Panel - Stream Deck Preview -->
-    <div class="w-1/2 bg-[#171d28] p-8 flex flex-col">
+    <div class="deck-workspace w-1/2 bg-[#171d28] p-8 flex flex-col">
       <!-- Device Header -->
       <div class="text-center mb-6">
         <div id="deck-type-indicator" class="device-title mb-1">Stream Deck Plus</div>
-        <div class="device-subtitle">Click any button, dial, or touch zone to configure</div>
+        <div class="device-subtitle">Drag actions or images here · Right-click to edit the primary script</div>
       </div>
 
       <!-- Stream Deck Visual Preview -->
-      <div class="flex-1 flex items-center justify-center min-h-0">
+      <div class="deck-stage flex-1 flex items-center justify-center min-h-0">
         <div id="deck-preview" class="relative">
           <!-- This will be populated with the actual deck layout -->
 
           <!-- Buttons Grid (for Plus: 2 rows × 4 cols) -->
-          <div id="buttons-grid" class="grid grid-cols-4 gap-3 mb-8 justify-items-center" style="padding-left: 24px;">
+          <div id="buttons-grid" class="grid grid-cols-4 gap-3 mb-8 justify-items-center">
             <!-- Buttons will be added dynamically -->
           </div>
 
@@ -72,46 +87,59 @@
           </div>
 
           <!-- Dials (for Plus: 4 dials) -->
-          <div id="dials-grid" class="grid grid-cols-4 gap-3 justify-items-center" style="padding-left: 28px; margin-top: 31px;">
+          <div id="dials-grid" class="grid grid-cols-4 gap-3 justify-items-center">
             <!-- Dials will be added dynamically -->
+          </div>
+
+          <div id="long-swipes">
+            <div>Swipe inward from either end zone · Drop an action or choose navigation</div>
+            <div class="flex gap-3">
+              <label>← Left
+                <select id="long-left" aria-label="Full swipe left">
+                  <option value="script">Page action</option>
+                  <option value="next">Next page</option>
+                  <option value="previous">Previous page</option>
+                </select>
+              </label>
+              <label>Right →
+                <select id="long-right" aria-label="Full swipe right">
+                  <option value="script">Page action</option>
+                  <option value="next">Next page</option>
+                  <option value="previous">Previous page</option>
+                </select>
+              </label>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Category Pills -->
-      <div class="mt-6">
-        <div class="text-xs text-gray-500 mb-2 font-medium">Categories</div>
-        <div id="categories" class="flex gap-2 overflow-x-auto pb-2">
-          <!-- Categories will be added dynamically -->
-        </div>
-      </div>
     </div>
 
     <!-- Right Panel - Configuration -->
     <div class="w-1/2 bg-[#0f141b] border-l border-[#232c3a] flex flex-col">
 
-      <!-- Device Selector -->
-      <div class="p-5 border-b border-[#232c3a]">
-        <label class="section-label">Device</label>
-        <select id="device-selector" class="w-full bg-[#171d28] border border-[#232c3a] rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-blue-500 transition-colors cursor-pointer">
-          <option>Stream Deck Plus</option>
-        </select>
-      </div>
-
       <!-- Profile Selector -->
       <div class="px-5 py-4 border-b border-[#232c3a]">
-        <label class="section-label">Profile</label>
-        <div class="flex gap-2">
-          <select id="profile-selector" class="flex-1 bg-[#171d28] border border-[#232c3a] rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-blue-500 transition-colors cursor-pointer">
-            <option>Default</option>
-          </select>
-          <button id="add-profile-btn" class="header-btn" title="New profile" style="padding:0 12px">
+        <div class="section-label">Pages <span class="normal-case tracking-normal"> · Drag to reorder</span></div>
+        <div class="flex items-center gap-2">
+          <div id="page-strip" aria-label="Pages"></div>
+          <button class="header-btn" id="sync-open" style="white-space:nowrap">Copy &amp; sync</button>
+          <button id="add-profile-btn" class="header-btn" title="New page" style="padding:0 12px">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="M12 5v14M5 12h14"/></svg>
           </button>
-          <button id="delete-profile-btn" class="icon-btn danger" title="Delete profile" style="padding:0 12px">
+          <button id="delete-profile-btn" class="icon-btn danger" title="Delete page" style="padding:0 12px">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
           </button>
         </div>
+        <details class="page-rules">
+          <summary>Open this page when an app is focused</summary>
+          <label for="page-apps">App names or window classes, separated by commas</label>
+          <div class="flex gap-2">
+            <input id="page-apps" placeholder="konsole, jetbrains-idea" autocomplete="off">
+            <button id="detect-app" class="header-btn" title="Switch to the target app within four seconds">Detect app</button>
+            <button id="bind-apps" class="header-btn">Save</button>
+          </div>
+        </details>
       </div>
 
       <!-- Search Actions -->
@@ -127,6 +155,8 @@
           >
         </div>
       </div>
+
+      <div id="categories" class="flex gap-2 overflow-x-auto px-5 py-3" aria-label="Filter actions"></div>
 
       <!-- Actions List -->
       <div class="flex-1 overflow-y-auto" id="actions-list">
@@ -297,96 +327,103 @@
     <div class="bg-[#0f141b] rounded-lg shadow-2xl w-[90vw] h-[80vh] flex flex-col" onclick="event.stopPropagation()">
       <div class="p-4 border-b border-[#232c3a] flex items-center justify-between">
         <h3 class="font-semibold" id="editor-title">Edit Script</h3>
-        <button id="close-editor" class="hover:bg-[#232c3a] rounded p-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <div class="flex items-center gap-3">
+          <span id="editor-status" class="text-xs text-gray-500"></span>
+          <button id="close-editor" class="hover:bg-[#232c3a] rounded p-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
       </div>
-      <div class="flex-1 overflow-hidden">
-        <textarea id="code-editor-textarea" class="w-full h-full"></textarea>
+      <div class="editor-tools">
+        <button id="editor-undo" title="Undo (Ctrl+Z)">Undo</button>
+        <button id="editor-redo" title="Redo (Ctrl+Y)">Redo</button>
+        <input id="editor-find" aria-label="Find in script" placeholder="Find in script   Ctrl+F">
+        <button id="editor-previous" aria-label="Previous match">↑</button>
+        <button id="editor-next" aria-label="Next match">↓</button>
+        <span id="editor-match" role="status"></span>
+        <span id="editor-position"></span>
+        <span id="editor-state" role="status"></span>
       </div>
-      <div class="p-4 border-t border-[#232c3a] flex gap-2 justify-end">
+      <div class="flex-1 overflow-hidden flex flex-col">
+        <div class="flex-1 overflow-hidden">
+          <textarea id="code-editor-textarea" class="w-full h-full"></textarea>
+        </div>
+        <div id="editor-output" class="hidden h-44 overflow-auto border-t border-[#232c3a] bg-black p-3 font-mono text-xs">
+          <div class="flex items-center justify-between mb-1 text-gray-400 sticky top-0 bg-black">
+            <span class="uppercase tracking-wide text-[10px]">Output</span>
+            <span id="editor-exit" class="text-gray-500"></span>
+          </div>
+          <pre id="editor-output-content" class="whitespace-pre-wrap text-gray-200 leading-relaxed"></pre>
+        </div>
+      </div>
+      <div class="p-4 border-t border-[#232c3a] flex gap-2 items-center">
+        <span id="editor-problems" class="text-xs text-gray-500 mr-auto"></span>
+        <button id="run-editor-btn" class="bg-[#171d28] hover:bg-[#232c3a] px-4 py-2 rounded text-sm transition-colors border border-[#232c3a] flex items-center gap-1.5" title="Save and run (Ctrl+Enter)">
+          <svg viewBox="0 0 24 24" fill="currentColor" style="width:14px;height:14px"><path d="M8 5v14l11-7z"/></svg> Save and run
+        </button>
+        <button id="stop-editor-btn" class="hidden bg-red-700 hover:bg-red-600 px-4 py-2 rounded text-sm transition-colors flex items-center gap-1.5">
+          <svg viewBox="0 0 24 24" fill="currentColor" style="width:14px;height:14px"><rect x="6" y="6" width="12" height="12" rx="1"/></svg> Stop
+        </button>
         <button id="cancel-editor-btn" class="bg-[#171d28] hover:bg-[#232c3a] px-4 py-2 rounded text-sm transition-colors border border-[#232c3a]">
-          Cancel
+          Close
         </button>
         <button id="save-editor-btn" class="bg-green-600 hover:bg-green-700 px-4 py-2 rounded text-sm font-medium transition-colors">
-          Save Script
+          Save · Ctrl+S
         </button>
       </div>
     </div>
   </div>
 
   <!-- Settings Modal -->
-  <div id="settings-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center">
-    <div class="bg-[#0f141b] rounded-lg shadow-2xl w-[600px] flex flex-col" onclick="event.stopPropagation()">
-      <div class="p-4 border-b border-[#232c3a] flex items-center justify-between">
-        <h3 class="font-semibold">Settings</h3>
-        <button id="close-settings" class="hover:bg-[#232c3a] rounded p-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+  <dialog id="sync" class="studio" aria-labelledby="sync-title">
+    <div class="modal-header"><h3 id="sync-title">Copy &amp; sync</h3><form method="dialog"><button aria-label="Close">×</button></form></div>
+    <div class="settings-body">
+      <div class="studio-line"><label>From<select id="sync-source"></select></label>→<label>To<select id="sync-page"></select></label></div>
+      <div id="sync-groups"></div>
+      <small>Copy replaces the selected controls once and backs up the originals. Lock follows the whole group live. Unlock restores your local setup.</small>
+      <output id="sync-note" role="status"></output>
+    </div>
+  </dialog>
+  <dialog id="settings-modal" aria-labelledby="settings-title">
+    <div class="modal-header">
+      <h3 id="settings-title">Settings</h3>
+      <button id="close-settings" aria-label="Close settings">×</button>
+    </div>
+    <div class="settings-body">
+      <div class="settings-row">
+        <label for="brightness-slider">Display brightness</label>
+        <output id="brightness-value" for="brightness-slider">75%</output>
       </div>
-
-      <div class="p-6 space-y-6 overflow-y-auto max-h-[70vh]">
-        <!-- Autostart -->
-        <div class="flex items-center justify-between">
-          <div>
-            <div class="font-medium">Start on System Boot</div>
-            <div class="text-sm text-gray-400">Automatically start the Stream Deck daemon when you log in</div>
-          </div>
-          <label class="relative inline-flex items-center cursor-pointer">
-            <input type="checkbox" id="autostart-toggle" class="sr-only peer">
-            <div class="w-11 h-6 bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-          </label>
+      <input type="range" id="brightness-slider" min="0" max="100" value="75">
+      <label class="settings-row" for="autostart-toggle">
+        <span>Start at login<small>Run the deck service when you sign in.</small></span>
+        <input type="checkbox" role="switch" id="autostart-toggle">
+      </label>
+      <div class="settings-service">
+        <h4>Background service</h4>
+        <small>If the deck stops responding, check the logs or restart the service.</small>
+        <div class="flex gap-2 mt-3">
+          <button id="view-logs" class="btn-secondary">View logs</button>
+          <button id="restart-daemon-btn" class="btn-secondary">Restart service</button>
         </div>
-
-        <!-- Brightness -->
-        <div>
-          <div class="flex items-center justify-between mb-2">
-            <div class="font-medium">Brightness</div>
-            <div id="brightness-value" class="text-sm text-gray-400">75%</div>
-          </div>
-          <input type="range" id="brightness-slider" min="0" max="100" value="75"
-                 class="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-600">
-          <div class="text-xs text-gray-400 mt-1">Adjust the brightness of your Stream Deck display</div>
-        </div>
-
-        <!-- Restart Daemon -->
-        <div>
-          <div class="font-medium mb-2">Daemon Control</div>
-          <button id="restart-daemon-btn" class="w-full bg-orange-600 hover:bg-orange-700 px-4 py-2 rounded text-sm font-medium transition-colors">
-            Restart Stream Deck Daemon
-          </button>
-          <div class="text-xs text-gray-400 mt-1">Restart the background service (use if buttons stop responding)</div>
-        </div>
-
-        <!-- About -->
-        <div class="pt-4 border-t border-[#232c3a]">
-          <div class="font-medium mb-2">About</div>
-          <div class="text-sm text-gray-400 space-y-1">
-            <div>Stream Deck Configurator v2.0</div>
-            <div>Linux Stream Deck Control System</div>
-            <div class="pt-2">
-              <a href="#" id="view-logs" class="text-blue-400 hover:text-blue-300">View Daemon Logs</a>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="p-4 border-t border-[#232c3a] flex justify-end">
-        <button id="close-settings-btn" class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded text-sm font-medium transition-colors">
-          Close
-        </button>
       </div>
     </div>
-  </div>
+    <div class="modal-footer items-center">
+      <small id="settings-status" role="status">Changes save automatically.</small>
+      <button id="close-settings-btn" class="btn-primary">Done</button>
+    </div>
+  </dialog>
 
   <!-- New Profile Modal -->
   <div id="new-profile-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center">
     <div class="bg-[#0f141b] rounded-lg shadow-2xl w-[420px] flex flex-col" onclick="event.stopPropagation()">
       <div class="p-4 border-b border-[#232c3a] flex items-center justify-between">
-        <h3 class="font-semibold">New Profile</h3>
+        <h3 class="font-semibold">New page</h3>
         <button id="close-new-profile" class="hover:bg-[#232c3a] rounded p-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="p-6 space-y-3">
-        <label class="section-label">Profile name</label>
+        <label class="section-label">Page name</label>
         <input id="new-profile-name" type="text" placeholder="e.g. gaming"
                class="w-full bg-[#171d28] border border-[#232c3a] rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:border-blue-500 transition-colors">
-        <div class="text-xs text-gray-500">Letters, numbers, dot, dash, underscore. Creates profiles/&lt;name&gt;/.</div>
+        <div class="text-xs text-gray-500">Letters, numbers, dot, dash, underscore.</div>
       </div>
       <div class="p-4 border-t border-[#232c3a] flex justify-end gap-2">
         <button id="cancel-new-profile" class="bg-[#171d28] hover:bg-[#232c3a] px-4 py-2 rounded text-sm transition-colors border border-[#232c3a]">Cancel</button>
@@ -414,6 +451,59 @@
   </div>
 
   <!-- Toast Notifications -->
+  <dialog id="effects" class="studio" aria-labelledby="effects-title">
+    <div class="modal-header"><h3 id="effects-title">Deck studio</h3><form method="dialog"><button aria-label="Close">×</button></form></div>
+    <div class="settings-body">
+      <div class="studio-line"><strong>Panorama</strong><label id="drift"><input id="motion" type="checkbox"> Animate</label></div>
+      <div id="themes" aria-label="Deck backgrounds">
+        <button data-art="off">Original</button><button data-art="aurora">Aurora</button>
+        <button data-art="sunset">Sunset</button><button data-art="custom">+ Image</button>
+      </div>
+      <small id="art-help"></small>
+      <div class="studio-line" id="motion-options">
+        <label>Frame rate<select id="art-fps">
+          <option value="2">2 FPS · Original</option><option value="6">6 FPS · Light</option>
+          <option value="12">12 FPS · Balanced</option><option value="20">20 FPS · Smooth</option>
+        </select></label>
+        <label>Drift speed<select id="art-speed">
+          <option value="0.5">Slow · 0.5×</option><option value="1">Normal · 1×</option><option value="2">Fast · 2×</option>
+        </select></label>
+      </div>
+      <section id="alerts">
+        <label><input id="notifications" type="checkbox"> Show desktop message previews</label>
+        <div class="studio-line" id="alert-options" style="margin-top:12px">
+          <label>Show on<select id="placement"></select></label>
+          <label><input id="fade" type="checkbox"> Fade in and out</label>
+        </div>
+        <small id="alerts-help"></small>
+      </section>
+      <section>
+        <div class="studio-line"><strong>Live badges</strong><select id="tile-key" aria-label="Status key"></select></div>
+        <div class="studio-line">
+          <label>Source<select id="tile-source"><option value="">None</option><option value="ha">Home Assistant</option><option value="todizzle">Todizzle</option><option value="local">Local JSON</option></select></label>
+          <label id="tile-label"><span>Field</span><input id="tile-value" maxlength="120"></label>
+        </div>
+        <small id="tile-help"></small>
+        <div class="studio-line">
+          <label>Home Assistant URL<input type="url" id="ha-url" placeholder="https://home.example:8123" spellcheck="false"></label>
+          <label>Todizzle URL<input type="url" id="todizzle-url" placeholder="https://todizzle.life" spellcheck="false"></label>
+        </div>
+        <div id="badge-access" hidden>
+          <div class="studio-line">
+            <label>Home Assistant token<input id="ha-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Long-lived access token"></label>
+            <label>Todizzle token<input id="todizzle-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="API token"></label>
+          </div>
+          <small>Apply saves tokens in your desktop keyring for the server above. Leave blank to keep a saved token. Local HTTP sends the token unencrypted.</small>
+          <div class="studio-line">
+            <button id="badge-test">Test connection</button>
+            <button id="badge-remove" hidden>Remove token</button>
+            <output id="badge-result" role="status"></output>
+          </div>
+        </div>
+      </section>
+      <div class="settings-row"><output id="studio-note" role="status"></output><button class="primary" id="effects-save">Apply to deck</button></div>
+    </div>
+  </dialog>
   <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2">  </div>
 
 

@@ -99,22 +99,14 @@ def read_mem_percent():
 
 # --- output ------------------------------------------------------------------
 
-def _active_profile_root():
-    f = config.PROFILE_FILE
-    name = f.read_text().strip() if f.exists() else ""
-    if not name or name == "default":
-        return config.SDP_HOME
-    root = config.PROFILES_DIR / name
-    return root if root.is_dir() else config.SDP_HOME
-
-
 def _element_dir(element):
-    root = _active_profile_root()
+    from .profiles import ProfileManager
+    paths = ProfileManager(config)
     if element.startswith("button-"):
-        return root / "buttons"
+        return paths.BUTTONS_DIR
     if element.startswith("dial-"):
-        return root / "dials"
-    return root / "touchscreen"
+        return paths.DIALS_DIR
+    return paths.TOUCH_DIR
 
 
 def write_widget_image(img, element):

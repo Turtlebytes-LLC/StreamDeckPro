@@ -14,7 +14,7 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-TOUCH_DIR="$REPO_ROOT/touchscreen"
+TOUCH_DIR="${SDP_TOUCH_DIR:-$REPO_ROOT/touchscreen}"
 GENERATOR="$SCRIPT_DIR/generate-status-image.py"
 
 # Accept "kind:zone" (systemd %i) or two positional args.

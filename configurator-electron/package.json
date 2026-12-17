@@ -1,11 +1,11 @@
 {
   "name": "streamdeck-configurator",
-  "version": "1.0.0",
+  "version": "2.2.0",
   "description": "Stream Deck Configuration UI",
   "main": "main.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node build.cjs",
     "start": "electron .",
     "package": "electron-builder"
   },

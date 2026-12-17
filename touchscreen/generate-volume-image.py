@@ -57,8 +57,10 @@ def generate_volume_image():
     
     draw.text((width//2, 88), "VOLUME", fill='#888888', font=font_small, anchor='mm')
     
-    script_dir = Path(__file__).parent
-    img.save(script_dir / 'touch-2.png')
+    script_dir = Path(os.environ.get("SDP_TOUCH_DIR", Path(__file__).parent))
+    tmp = script_dir / 'touch-2.png.tmp'
+    img.save(tmp, 'PNG')
+    tmp.replace(script_dir / 'touch-2.png')  # atomic: daemon never sees a half-written file
 
 if __name__ == '__main__':
     generate_volume_image()

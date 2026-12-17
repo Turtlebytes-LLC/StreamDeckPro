@@ -42,10 +42,10 @@ _sdp_element_dir() {
     local root
     root="$(sdp_profile_root)"
     case "$1" in
-        button-*)            echo "$root/buttons" ;;
-        dial-*)              echo "$root/dials" ;;
-        touch-*|longswipe-*) echo "$root/touchscreen" ;;
-        *)                   echo "$root/buttons" ;;
+        button-*)            echo "${SDP_BUTTONS_DIR:-$root/buttons}" ;;
+        dial-*)              echo "${SDP_DIALS_DIR:-$root/dials}" ;;
+        touch-*|longswipe-*) echo "${SDP_TOUCH_DIR:-$root/touchscreen}" ;;
+        *)                   echo "${SDP_BUTTONS_DIR:-$root/buttons}" ;;
     esac
 }
 

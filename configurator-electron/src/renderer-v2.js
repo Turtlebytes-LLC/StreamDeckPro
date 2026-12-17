@@ -5,6 +5,7 @@
 let selectedElement = null;
 let dirs = {};
 let device = null;
+let swipeLabels = {};
 let codeEditor = null;
 let currentScriptPath = null;
 let pendingScriptAssignment = null;
@@ -36,6 +37,10 @@ async function updateDeviceStatus() {
   const text = document.getElementById('device-status-text');
   if (!chip || !text) return;
   try {
+    if (dirs.platform && dirs.platform !== 'linux') {
+      chip.hidden = true;
+      return;
+    }
     const res = await window.api.execCommand('systemctl --user is-active streamdeck 2>/dev/null || echo inactive');
     const active = res && res.success && (res.stdout || '').trim() === 'active';
     if (active) {
@@ -72,9 +77,27 @@ async function init() {
 
     // Detect device type
     device = await detectDevice();
+    document.querySelector("#studio-open").hidden = !device.buttons;
+    document.getElementById('deck-type-indicator').textContent = device.device_type;
+    const stage = document.querySelector('.deck-stage');
+    const preview = document.getElementById('deck-preview');
+    const fitDeck = () => {
+      const scale = Math.min(1, stage.clientWidth / preview.offsetWidth, stage.clientHeight / preview.offsetHeight);
+      preview.style.zoom = scale;
+    };
+    const observer = new ResizeObserver(fitDeck);
+    observer.observe(stage);
+    observer.observe(preview);
     console.log('Device detected:', device);
 
-    // Render the deck preview
+    const labels = await window.api.readFile(`${dirs.streamdeck}/streamdeckpro/swipe_labels.json`);
+    try {
+      swipeLabels = labels.success ? JSON.parse(labels.content) : {};
+    } catch (error) {
+      console.warn('Swipe captions unavailable', error);
+      swipeLabels = {};
+    }
+    await loadProfiles();
     await renderDeckPreview();
     console.log('Deck preview rendered');
 
@@ -82,9 +105,6 @@ async function init() {
     setupEventListeners();
     console.log('Event listeners setup');
 
-    // Load profiles into the selector
-    await loadProfiles();
-    console.log('Profiles loaded');
 
     // Load categories
     loadCategories();
@@ -97,6 +117,14 @@ async function init() {
     // Live daemon status chip (poll every 5s)
     updateDeviceStatus();
     setInterval(updateDeviceStatus, 5000);
+    setInterval(async () => {
+      if (document.getElementById('detect-app').disabled || document.querySelector('.page-rules[open]') ||
+          document.hidden || draggedAction || draggingPage !== null ||
+          document.querySelector('dialog[open], [id$="-modal"]:not(.hidden):not(dialog)') ||
+          document.activeElement?.matches('input, textarea, select')) return;
+      const current = await window.api.listProfiles();
+      if (current.success && dirs.profile !== current.active) await refreshPage();
+    }, 1500);
 
     showToast('Stream Deck configurator ready!', 'success');
   } catch (error) {
@@ -124,16 +152,13 @@ async function init() {
 // Detect device type (defaults to Stream Deck Plus)
 async function detectDevice() {
   try {
-    // Try to find device-info.json in the project root
-    const projectRoot = dirs.buttons ? dirs.buttons.replace('/buttons', '') : '';
-    const infoPath = `${projectRoot}/device-info.json`;
-
+    const infoPath = `${dirs.streamdeck}/.device-info.json`;
     if (await window.api.fileExists(infoPath)) {
       const result = await window.api.readFile(infoPath);
       if (result.success && result.content) {
         const deviceInfo = JSON.parse(result.content);
         console.log('Loaded device info from file:', deviceInfo);
-        return deviceInfo;
+        if (deviceInfo.profile) return { ...deviceInfo.profile, device_type: deviceInfo.device_type };
       }
     }
   } catch (error) {
@@ -161,10 +186,15 @@ async function renderDeckPreview() {
   dialsGrid.innerHTML = '';
   touchPreview.innerHTML = '';
 
+  for (const [grid, count] of [[buttonsGrid, device.buttons], [dialsGrid, device.dials], [touchPreview, device.touchscreen]]) {
+    grid.hidden = !count;
+  }
+
   // Render buttons
   if (device.buttons > 0) {
-    const cols = device.buttons === 6 ? 3 : 4;
-    buttonsGrid.className = `grid grid-cols-${cols} gap-2 mb-4`;
+    const cols = device.button_layout?.[0] || 4;
+    buttonsGrid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    buttonsGrid.className = 'grid gap-2 mb-4 justify-items-center';
 
     for (let i = 1; i <= device.buttons; i++) {
       const button = await createButtonElement(i);
@@ -174,7 +204,7 @@ async function renderDeckPreview() {
 
   // Render dials
   if (device.dials > 0) {
-    dialsGrid.className = `grid grid-cols-${device.dials} gap-4 mb-4`;
+    dialsGrid.className = `grid grid-cols-${device.dials} gap-2 mb-4 justify-items-center`;
 
     for (let i = 1; i <= device.dials; i++) {
       const dial = createDialElement(i);
@@ -187,7 +217,7 @@ async function renderDeckPreview() {
     touchPreview.className = `grid grid-cols-${device.touchscreen.zones} gap-2`;
 
     for (let i = 1; i <= device.touchscreen.zones; i++) {
-      const zone = await createTouchZoneElement(i);
+      const zone = await createTouchZoneElement(i, swipeLabels);
       touchPreview.appendChild(zone);
     }
   }
@@ -239,6 +269,11 @@ async function createButtonElement(num) {
       if (result.success && result.content.trim()) {
         const label = document.createElement('div');
         label.className = 'button-label';
+        if (!imagePath) {
+          button.classList.add('text-tile');
+          const position = await window.api.readFile(`${dirs.buttons}/button-${num}-position.txt`);
+          button.dataset.position = position.success ? position.content.trim() : 'bottom';
+        }
         label.textContent = result.content.trim();
         button.appendChild(label);
       }
@@ -280,8 +315,57 @@ function createDialElement(num) {
   return dial;
 }
 
-// Create a touchscreen zone element
-async function createTouchZoneElement(num) {
+async function resetSwipeCaption(path) {
+  if (!path.includes('-swipe-')) return;
+  const caption = path.replace(/\.sh$/, '.txt');
+  if (!await window.api.fileExists(caption)) return;
+  const result = await window.api.deleteFile(caption);
+  if (!result.success) throw new Error(result.error);
+}
+
+async function swipeCaption(path, captions) {
+  const result = await window.api.readFile(path);
+  if (!result.success) return '';
+  const custom = await window.api.readFile(path.replace(/\.sh$/, '.txt'));
+  if (custom.success) return custom.content.trim();
+  const line = result.content.split('\n').map(s => s.trim())
+    .find(s => s.startsWith('# Swipe:') || (s && !s.startsWith('#')));
+  if (!line) return '';
+  if (line.startsWith('# Swipe:')) return line.slice(8).trim();
+  const profile = line.match(/^google-chrome --profile-directory="(Profile \d+)"/);
+  if (profile) return profile[1];
+  return Object.entries(captions).find(([cmd]) => line === cmd || line.startsWith(cmd + ' '))?.[1] || 'Custom';
+}
+
+async function addSwipeHints(zone, num, captions) {
+  const directions = [['left', '←'], ['right', '→'], ['up', '↑'], ['down', '↓']];
+  const hints = await Promise.all(directions.map(async ([direction, arrow]) => {
+    const path = `${dirs.touch}/touch-${num}-swipe-${direction}.sh`;
+    const inward = (num === 1 && direction === 'right') ||
+      (num === device.touchscreen.zones && direction === 'left');
+    if (inward && document.querySelectorAll('#page-strip button').length > 1) {
+      const mode = pageSettings[direction] || (direction === 'left' ? 'previous' : 'next');
+      if (mode === 'next') return `${arrow} Next page`;
+      if (mode === 'previous') return `${arrow} Prev page`;
+    }
+    const label = await swipeCaption(path, captions);
+    return label && `${arrow} ${label}`;
+  }));
+  if (!hints.some(Boolean)) return;
+  zone.classList.add('has-hints');
+  zone.title = hints.filter(Boolean).join('   ');
+  hints.forEach((text, index) => {
+    const hint = document.createElement('span');
+    hint.className = 'swipe-hint';
+    hint.style[index < 2 ? 'top' : 'bottom'] = '0';
+    hint.style[index % 2 ? 'right' : 'left'] = '0';
+    hint.textContent = text;
+    if (/Shut down|Suspend/.test(text)) hint.classList.add('warning');
+    zone.appendChild(hint);
+  });
+}
+
+async function createTouchZoneElement(num, captions) {
   const zone = document.createElement('div');
   zone.className = 'deck-touch-zone';
   zone.dataset.type = 'touch';
@@ -319,6 +403,7 @@ async function createTouchZoneElement(num) {
   // Add click handler
   zone.addEventListener('click', () => selectElement(zone, 'touch', num));
   
+  await addSwipeHints(zone, num, captions);
   setupDragAndDrop(zone, 'touch', num);
 
   return zone;
@@ -326,7 +411,7 @@ async function createTouchZoneElement(num) {
 
 // Find image file with any extension
 async function findImageFile(basePath) {
-  const extensions = ['.png', '.jpg', '.jpeg', '.svg'];
+  const extensions = ['.svg', '.png', '.jpg', '.jpeg'];
 
   for (const ext of extensions) {
     const path = basePath + ext;
@@ -340,6 +425,7 @@ async function findImageFile(basePath) {
 
 // Select an element for configuration
 function selectElement(element, type, num) {
+  if (linkedSource(type)) return showToast("Edit on " + linkedSource(type) + " or unlock in Copy & sync.", "info");
   // Deselect previous
   document.querySelectorAll('.deck-button, .deck-dial, .deck-touch-zone')
     .forEach(el => el.classList.remove('selected'));
@@ -375,6 +461,25 @@ async function showConfigPanel(type, num) {
   panel.classList.add('slide-in');
 }
 
+async function assignMacroDial() {
+  const { type, num } = selectedElement;
+  if (type !== 'dial') return showToast('Drop this action on a dial.', 'info');
+  const dir = dirs.dials;
+  if (!confirm(`Use Dial ${num} for macros? This replaces all four dial actions on this page. Recordings are shared by dial number across pages.`)) return;
+  for (const key of ['press', 'cw', 'ccw', 'longpress']) {
+    const command = key === 'longpress' ? 'clear' : key;
+    const path = `${dir}/dial-${num}-${key}.sh`;
+    const content = `#!/bin/bash\nexec "$SDP_HOME/lib/sdp-macro.sh" ${command} ${num}\n`;
+    const result = await window.api.writeFile(path, content);
+    if (!result.success) return showToast(result.error, 'error');
+    const chmod = await window.api.makeExecutable(path);
+    if (!chmod.success) return showToast(chmod.error, 'error');
+  }
+  await showConfigPanel('dial', num);
+  await loadActions();
+  showToast(`Dial ${num} ready · Press to record or replay, hold to clear`, 'success');
+}
+
 async function showDialPanel(num) {
   const panelContent = document.querySelector('#element-panel .p-5.space-y-6');
   
@@ -385,7 +490,11 @@ async function showDialPanel(num) {
     { key: 'longpress', name: 'Long Press', icon: '⏱', color: 'red' }
   ];
   
-  let html = '';
+  let html = `
+    <div class="macro-setup">
+      <button class="header-btn" onclick="assignMacroDial()">Set up macro dial</button>
+      <p>Press to record, finish or replay. Turn to step forward or back. Hold to clear.</p>
+    </div>`;
   
   for (const action of dialActions) {
     const scriptPath = `${dirs.dials}/dial-${num}-${action.key}.sh`;
@@ -422,9 +531,8 @@ async function showDialPanel(num) {
           <button
             onclick="editDialScript('${num}', '${action.key}')"
             class="bg-purple-600 hover:bg-purple-700 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors"
-            ${!scriptExists ? 'disabled style="opacity: 0.5; cursor: not-allowed;"' : ''}
           >
-            Edit
+            ${scriptExists ? 'Edit' : 'Create'}
           </button>
           <button
             onclick="clearDialScript('${num}', '${action.key}')"
@@ -519,9 +627,8 @@ async function showButtonPanel(num) {
           <button
             onclick="editButtonScript('${num}', '${action.key}')"
             class="bg-purple-600 hover:bg-purple-700 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors"
-            ${!scriptExists ? 'disabled style="opacity: 0.5; cursor: not-allowed;"' : ''}
           >
-            Edit
+            ${scriptExists ? 'Edit' : 'Create'}
           </button>
           <button
             onclick="clearButtonScript('${num}', '${action.key}')"
@@ -640,9 +747,8 @@ async function showTouchPanel(num) {
           <button
             onclick="editTouchScript('${num}', '${action.key}')"
             class="bg-purple-600 hover:bg-purple-700 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors"
-            ${!scriptExists ? 'disabled style="opacity: 0.5; cursor: not-allowed;"' : ''}
           >
-            Edit
+            ${scriptExists ? 'Edit' : 'Create'}
           </button>
           <button
             onclick="clearTouchScript('${num}', '${action.key}')"
@@ -686,6 +792,35 @@ async function showTouchPanel(num) {
   `;
   
   panelContent.innerHTML = html;
+  const fields = document.createElement('fieldset');
+  fields.className = 'swipe-fields';
+  fields.innerHTML = '<legend>Swipe captions</legend>';
+  for (const action of touchActions.filter(a => a.key.startsWith('-swipe'))) {
+    const base = `${dirs.touch}/touch-${num}${action.key}`;
+    const label = document.createElement('label');
+    label.textContent = action.name;
+    const input = document.createElement('input');
+    input.maxLength = 10;
+    input.disabled = !await window.api.fileExists(base + '.sh');
+    input.placeholder = input.disabled ? 'Unassigned' : 'Automatic';
+    if (!input.disabled) {
+      const caption = await window.api.readFile(base + '.txt');
+      if (caption.success) input.value = caption.content.trim();
+      else input.placeholder = await swipeCaption(base + '.sh', swipeLabels);
+    }
+    input.onchange = async () => {
+      const file = base + '.txt';
+      const value = input.value.trim();
+      if (!value && !await window.api.fileExists(file)) return;
+      const result = value ? await window.api.writeFile(file, value) : await window.api.deleteFile(file);
+      if (!result.success) return showToast(result.error, 'error');
+      input.placeholder = await swipeCaption(base + '.sh', swipeLabels);
+      await renderDeckPreview();
+    };
+    label.appendChild(input);
+    fields.appendChild(label);
+  }
+  panelContent.prepend(fields);
 }
 
 // Load element configuration
@@ -974,7 +1109,7 @@ async function showIconLibrary(category = null, color = null) {
     }
 
     iconItem.title = file;
-    iconItem.addEventListener('click', () => selectIcon(iconPath));
+    iconItem.addEventListener('click', () => selectIconPath(iconPath));
 
     iconGrid.appendChild(iconItem);
   }
@@ -985,7 +1120,7 @@ async function showIconLibrary(category = null, color = null) {
 
 
 // Select icon from library
-async function selectIcon(iconPath) {
+async function selectIconPath(iconPath) {
   console.log('selectIcon called with:', iconPath);
 
   if (!selectedElement) {
@@ -1044,7 +1179,7 @@ async function clearImage() {
   const prefix = type === 'button' ? 'button' : type === 'dial' ? 'dial' : 'touch';
 
   try {
-    const extensions = ['.png', '.jpg', '.jpeg', '.svg'];
+    const extensions = ['.svg', '.png', '.jpg', '.jpeg'];
 
     for (const ext of extensions) {
       const path = `${dir}/${prefix}-${num}${ext}`;
@@ -1088,7 +1223,7 @@ async function browseScript() {
       // Make script executable
       const makeExecResult = await window.api.makeExecutable(destPath);
       if (!makeExecResult.success) {
-        console.warn('Could not make script executable:', makeExecResult.error);
+        throw new Error(makeExecResult.error);
       }
 
       showToast('Script assigned!', 'success');
@@ -1153,13 +1288,8 @@ window.browseDialScript = async function(dialNum, actionKey) {
   }
 }
 
-window.editDialScript = async function(dialNum, actionKey) {
-  const scriptPath = `${dirs.dials}/dial-${dialNum}-${actionKey}.sh`;
-  
-  if (await window.api.fileExists(scriptPath)) {
-    await window.api.execCommand(`xdg-open "${scriptPath}"`);
-    showToast('Opening script in editor...', 'info');
-  }
+window.editDialScript = function(dialNum, actionKey) {
+  return openCodeEditor(`${dirs.dials}/dial-${dialNum}-${actionKey}.sh`);
 }
 
 window.clearDialScript = async function(dialNum, actionKey) {
@@ -1194,7 +1324,8 @@ window.browseButtonScript = async function(buttonNum, actionKey) {
     if (result.success && result.filePath) {
       const destPath = `${dirs.buttons}/button-${buttonNum}${actionKey}.sh`;
 
-      await window.api.copyFile(result.filePath, destPath);
+      const copy = await window.api.copyFile(result.filePath, destPath);
+      if (!copy.success) throw new Error(copy.error);
       await window.api.makeExecutable(destPath);
 
       showToast(`Script assigned!`, 'success');
@@ -1207,13 +1338,8 @@ window.browseButtonScript = async function(buttonNum, actionKey) {
   }
 }
 
-window.editButtonScript = async function(buttonNum, actionKey) {
-  const scriptPath = `${dirs.buttons}/button-${buttonNum}${actionKey}.sh`;
-  
-  if (await window.api.fileExists(scriptPath)) {
-    await window.api.execCommand(`xdg-open "${scriptPath}"`);
-    showToast('Opening script in editor...', 'info');
-  }
+window.editButtonScript = function(buttonNum, actionKey) {
+  return openCodeEditor(`${dirs.buttons}/button-${buttonNum}${actionKey}.sh`);
 }
 
 window.clearButtonScript = async function(buttonNum, actionKey) {
@@ -1310,11 +1436,14 @@ window.browseTouchScript = async function(zoneNum, actionKey) {
     if (result.success && result.filePath) {
       const destPath = `${dirs.touch}/touch-${zoneNum}${actionKey}.sh`;
 
-      await window.api.copyFile(result.filePath, destPath);
+      const copy = await window.api.copyFile(result.filePath, destPath);
+      if (!copy.success) throw new Error(copy.error);
       await window.api.makeExecutable(destPath);
+      await resetSwipeCaption(destPath);
 
       showToast(`Script assigned!`, 'success');
       await new Promise(resolve => setTimeout(resolve, 600));
+      await renderDeckPreview();
       await showTouchPanel(zoneNum);
     }
   } catch (error) {
@@ -1323,13 +1452,8 @@ window.browseTouchScript = async function(zoneNum, actionKey) {
   }
 }
 
-window.editTouchScript = async function(zoneNum, actionKey) {
-  const scriptPath = `${dirs.touch}/touch-${zoneNum}${actionKey}.sh`;
-  
-  if (await window.api.fileExists(scriptPath)) {
-    await window.api.execCommand(`xdg-open "${scriptPath}"`);
-    showToast('Opening script in editor...', 'info');
-  }
+window.editTouchScript = function(zoneNum, actionKey) {
+  return openCodeEditor(`${dirs.touch}/touch-${zoneNum}${actionKey}.sh`);
 }
 
 window.clearTouchScript = async function(zoneNum, actionKey) {
@@ -1341,6 +1465,7 @@ window.clearTouchScript = async function(zoneNum, actionKey) {
     }
 
     showToast(`Script cleared!`, 'success');
+    await renderDeckPreview();
     await showTouchPanel(zoneNum);
   } catch (error) {
     console.error('Clear touch script error:', error);
@@ -1419,17 +1544,21 @@ window.closeTouchPanel = function() {
   selectedElement = null;
 }
 
-// Open code editor for current script
-async function openCodeEditor() {
-  if (!selectedElement) {
-    showToast('Select a button, dial, or touch zone first', 'info');
-    return;
+// Open code editor. Pass an explicit scriptPath (per-gesture Edit buttons) or
+// call with no path to edit the selected element's main script.
+async function openCodeEditor(scriptPath) {
+  if (typeof scriptPath !== 'string') { // may receive a click Event - ignore it
+    if (!selectedElement) {
+      showToast('Select a button, dial, or touch zone first', 'info');
+      return;
+    }
+    const { type, num } = selectedElement;
+    const dir = type === 'button' ? dirs.buttons : type === 'dial' ? dirs.dials : dirs.touch;
+    const prefix = type === 'button' ? 'button' : type === 'dial' ? 'dial' : 'touch';
+    scriptPath = `${dir}/${prefix}-${num}.sh`;
   }
 
-  const { type, num } = selectedElement;
-  const dir = type === 'button' ? dirs.buttons : type === 'dial' ? dirs.dials : dirs.touch;
-  const prefix = type === 'button' ? 'button' : type === 'dial' ? 'dial' : 'touch';
-  const scriptPath = `${dir}/${prefix}-${num}.sh`;
+  const fileName = scriptPath.split('/').pop();
 
   try {
     // Check if script exists
@@ -1440,11 +1569,13 @@ async function openCodeEditor() {
       const result = await window.api.readFile(scriptPath);
       if (result.success) {
         scriptContent = result.content;
+      } else {
+        throw new Error(result.error || 'Could not read the script');
       }
     } else {
       // Create a default script template
       scriptContent = `#!/bin/bash
-# Script for ${type} ${num}
+# ${fileName}
 
 # Add your commands here
 `;
@@ -1453,7 +1584,7 @@ async function openCodeEditor() {
     // Store current script path
     currentScriptPath = scriptPath;
 
-    // Initialize CodeMirror if not already done
+    // Initialize CodeMirror (with IDE features) if not already done
     if (!codeEditor) {
       const textarea = document.getElementById('code-editor-textarea');
       codeEditor = CodeMirror.fromTextArea(textarea, {
@@ -1464,79 +1595,272 @@ async function openCodeEditor() {
         indentUnit: 2,
         tabSize: 2,
         indentWithTabs: false,
+        autoCloseBrackets: true,
+        matchBrackets: true,
+        styleActiveLine: true,
+        gutters: ['CodeMirror-lint-markers', 'CodeMirror-linenumbers'],
+        lint: { async: true, getAnnotations: lintShellScript, delay: 400 },
+        hintOptions: { hint: sdpHint, completeSingle: false },
         extraKeys: {
-          'Ctrl-S': function() {
-            saveCodeEditor();
-          }
+          'Ctrl-S': () => saveCodeEditor(),
+          'Cmd-S': () => saveCodeEditor(),
+          'Ctrl-F': () => document.getElementById('editor-find').select(),
+          'Cmd-F': () => document.getElementById('editor-find').select(),
+          'Ctrl-Enter': () => runCurrentScript(),
+          'Ctrl-Space': 'autocomplete',
+          'Ctrl-/': 'toggleComment',
+          'Cmd-/': 'toggleComment'
+        }
+      });
+
+      codeEditor.on('change', updateEditorState);
+      codeEditor.on('cursorActivity', updateEditorState);
+      // Trigger autocomplete as you type an identifier.
+      codeEditor.on('inputRead', (cm, change) => {
+        if (!cm.state.completionActive && change.text[0] && /[\w-]/.test(change.text[0])) {
+          cm.showHint({ hint: sdpHint, completeSingle: false });
         }
       });
     }
 
-    // Set content
+    // Reset the run/output panel for the newly opened script.
+    resetEditorOutput();
+
+    // Set content (triggers a lint pass)
     codeEditor.setValue(scriptContent);
+    codeEditor.clearHistory();
+    if (exists) codeEditor.markClean();
+    updateEditorState();
+    document.getElementById('editor-find').value = '';
+    document.getElementById('editor-match').textContent = '';
 
     // Update title
-    const typeNames = { button: 'Button', dial: 'Dial', touch: 'Touch Zone' };
-    document.getElementById('editor-title').textContent = `Edit Script - ${typeNames[type]} ${num}`;
+    document.getElementById('editor-title').textContent = `${dirs.profile || "default"} / ${fileName}`;
 
     // Show modal
     document.getElementById('code-editor-modal').classList.remove('hidden');
 
-    // Refresh editor (needed when showing/hiding)
-    setTimeout(() => codeEditor.refresh(), 10);
+    // Refresh + lint once visible (needed when showing/hiding).
+    setTimeout(() => {
+      codeEditor.refresh();
+      codeEditor.focus();
+      if (codeEditor.performLint) codeEditor.performLint();
+    }, 20);
   } catch (error) {
     console.error('Open editor error:', error);
     showToast(`Error: ${error.message}`, 'error');
   }
 }
 
-// Save code editor content
-async function saveCodeEditor() {
-  if (!currentScriptPath) return;
-
-  try {
-    const content = codeEditor.getValue();
-
-    // Save the file
-    const result = await window.api.writeFile(currentScriptPath, content);
-
-    if (result.success) {
-      // Make executable
-      await window.api.makeExecutable(currentScriptPath);
-
-      showToast('Script saved!', 'success');
-
-      // Close modal
-      closeCodeEditor();
-
-      // Refresh the type-specific panel (no shared script input in the v2 UI).
-      if (selectedElement) await showConfigPanel(selectedElement.type, selectedElement.num);
-
-      // Give daemon time to detect the change
-      await new Promise(resolve => setTimeout(resolve, 600));
-    } else {
-      showToast(`Save failed: ${result.error}`, 'error');
-    }
-  } catch (error) {
-    console.error('Save editor error:', error);
-    showToast(`Error: ${error.message}`, 'error');
+async function writeEditorBuffer() {
+  const path = currentScriptPath;
+  const content = codeEditor.getValue();
+  const result = await window.api.writeFile(path, content);
+  if (!result.success) throw new Error(result.error || 'Could not write script');
+  const chmod = await window.api.makeExecutable(path);
+  if (!chmod.success) throw new Error(chmod.error || 'Could not make script executable');
+  if (path === currentScriptPath && content === codeEditor.getValue()) {
+    codeEditor.markClean();
+    updateEditorState();
   }
 }
 
-// Close code editor
+function updateEditorState() {
+  const state = document.getElementById('editor-state');
+  state.textContent = codeEditor.isClean() ? 'Saved' : 'Unsaved';
+  state.classList.toggle('dirty', !codeEditor.isClean());
+  const { line, ch } = codeEditor.getCursor();
+  document.getElementById('editor-position').textContent = `Ln ${line + 1} · Col ${ch + 1}`;
+}
+
+function findInScript(backward = false) {
+  const query = document.getElementById('editor-find').value.toLowerCase();
+  if (!query) return;
+  const code = codeEditor.getValue().toLowerCase();
+  const start = codeEditor.indexFromPos(codeEditor.getCursor(backward ? 'from' : 'to'));
+  let index = backward ? (start ? code.lastIndexOf(query, start - 1) : -1) : code.indexOf(query, start);
+  if (index < 0) index = backward ? code.lastIndexOf(query) : code.indexOf(query);
+  const status = document.getElementById('editor-match');
+  status.textContent = index < 0 ? 'No match' : '';
+  if (index >= 0) codeEditor.setSelection(codeEditor.posFromIndex(index), codeEditor.posFromIndex(index + query.length));
+}
+
+async function saveCodeEditor() {
+  if (!currentScriptPath) return;
+  try {
+    await writeEditorBuffer();
+    if (currentScriptPath?.includes('-swipe-')) await renderDeckPreview();
+    if (selectedElement) await showConfigPanel(selectedElement.type, selectedElement.num);
+    await loadActions();
+    codeEditor.focus();
+  } catch (error) {
+    showToast(`Save failed: ${error.message}`, 'error');
+  }
+}
+
 function closeCodeEditor() {
+  if (currentScriptPath && !codeEditor.isClean() && !confirm('Discard unsaved script changes?')) return;
+  window.api.stopScript?.();
   document.getElementById('code-editor-modal').classList.add('hidden');
   currentScriptPath = null;
+}
+
+// --- Editor IDE features: linting, autocomplete, run ------------------------
+
+// Async lint bridge: bash -n (+ shellcheck if installed) -> CodeMirror markers.
+async function lintShellScript(content, updateLinting) {
+  try {
+    const res = await window.api.lintScript(content);
+    const annotations = (res.diagnostics || []).map((d) => {
+      const line = Math.max(0, (d.line || 1) - 1);
+      const chFrom = Math.max(0, (d.col || 1) - 1);
+      const endLine = d.endLine ? d.endLine - 1 : line;
+      const endCh = d.endCol ? d.endCol - 1 : chFrom + 1;
+      return {
+        message: `${d.message}${d.source ? ` [${d.source}]` : ''}`,
+        severity: d.severity === 'error' ? 'error' : 'warning',
+        from: CodeMirror.Pos(line, chFrom),
+        to: CodeMirror.Pos(endLine, Math.max(endCh, chFrom + 1))
+      };
+    });
+    updateLinting(annotations);
+    updateProblemsIndicator(res);
+  } catch (e) {
+    updateLinting([]);
+    const el = document.getElementById('editor-problems');
+    if (el) el.innerHTML = `<span class="text-yellow-400">lint unavailable: ${e.message}</span>`;
+  }
+}
+
+function updateProblemsIndicator(res) {
+  const el = document.getElementById('editor-problems');
+  const statusEl = document.getElementById('editor-status');
+  const diags = (res && res.diagnostics) || [];
+  const errors = diags.filter((d) => d.severity === 'error').length;
+  const warnings = diags.length - errors;
+
+  if (el) {
+    if (!diags.length) {
+      el.innerHTML = '<span class="text-green-400">No issues</span>';
+    } else {
+      const parts = [];
+      if (errors) parts.push(`<span class="text-red-400">${errors} error${errors !== 1 ? 's' : ''}</span>`);
+      if (warnings) parts.push(`<span class="text-yellow-400">${warnings} warning${warnings !== 1 ? 's' : ''}</span>`);
+      el.innerHTML = parts.join(' &middot; ');
+    }
+  }
+  if (statusEl) {
+    statusEl.textContent = res && res.shellcheck === false ? 'basic syntax check (install shellcheck for more)' : '';
+  }
+}
+
+// Autocomplete pool: bash keywords, common commands, sdp-helpers, snippets,
+// plus words already in the document.
+const BASH_KEYWORDS = ['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'do', 'done', 'case', 'esac', 'function', 'in', 'until', 'return', 'break', 'continue', 'local', 'export', 'readonly', 'declare', 'echo', 'printf', 'read', 'exit', 'source'];
+const COMMON_CMDS = ['notify-send', 'xdotool', 'wpctl', 'pactl', 'playerctl', 'python3', 'sleep', 'grep', 'sed', 'awk', 'curl', 'systemctl', 'pgrep', 'pkill', 'google-chrome', 'firefox'];
+const HELPER_FNS = ['sdp_active_profile', 'sdp_profile_root', 'sdp_list_profiles', 'sdp_switch_profile', 'sdp_cycle_profile', 'sdp_notify', 'sdp_set_image', 'sdp_set_label', 'sdp_state_get', 'sdp_state_set', 'sdp_toggle', 'sdp_log'];
+const SNIPPETS = [
+  { text: 'source "$SDP_HOME/lib/sdp-helpers.sh"', displayText: 'snippet: source helpers' },
+  { text: 'notify-send "Stream Deck" "message" -t 2000', displayText: 'snippet: notify-send' },
+  { text: 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle', displayText: 'snippet: toggle mute' },
+  { text: 'if [ -z "$1" ]; then\n  echo "usage"\n  exit 1\nfi', displayText: 'snippet: arg guard' }
+];
+
+function sdpHint(cm) {
+  const cur = cm.getCursor();
+  const token = cm.getTokenAt(cur);
+  const start = /[\w-]/.test(token.string) ? token.start : cur.ch;
+  const word = cm.getRange(CodeMirror.Pos(cur.line, start), cur).toLowerCase();
+
+  const docWords = new Set();
+  cm.getValue().split(/[^\w-]+/).forEach((w) => { if (w.length > 2) docWords.add(w); });
+
+  const pool = [
+    ...HELPER_FNS.map((f) => ({ text: f, displayText: `${f}  (helper)` })),
+    ...SNIPPETS,
+    ...COMMON_CMDS.map((c) => ({ text: c })),
+    ...BASH_KEYWORDS.map((k) => ({ text: k })),
+    ...[...docWords].map((w) => ({ text: w }))
+  ];
+
+  const seen = new Set();
+  const list = pool.filter((item) => {
+    const t = (item.text || '').toLowerCase();
+    if (!t || seen.has(t)) return false;
+    seen.add(t);
+    if (!word) return true;
+    return t.startsWith(word) || (item.displayText || '').toLowerCase().includes(word);
+  }).slice(0, 40);
+
+  return { list, from: CodeMirror.Pos(cur.line, start), to: cur };
+}
+
+function resetEditorOutput() {
+  const panel = document.getElementById('editor-output');
+  const content = document.getElementById('editor-output-content');
+  const exitEl = document.getElementById('editor-exit');
+  if (panel) panel.classList.add('hidden');
+  if (content) content.textContent = '';
+  if (exitEl) { exitEl.textContent = ''; exitEl.className = 'text-gray-500'; }
+  document.getElementById('run-editor-btn')?.classList.remove('hidden');
+  document.getElementById('stop-editor-btn')?.classList.add('hidden');
+}
+
+// Save the buffer, then run it and stream output into the panel.
+async function runCurrentScript() {
+  if (!currentScriptPath) return;
+  try {
+    await writeEditorBuffer();
+  } catch (e) {
+    showToast(`Could not save before run: ${e.message}`, 'error');
+    return;
+  }
+
+  const panel = document.getElementById('editor-output');
+  const content = document.getElementById('editor-output-content');
+  const exitEl = document.getElementById('editor-exit');
+  content.textContent = '';
+  exitEl.textContent = 'running...';
+  exitEl.className = 'text-gray-400';
+  panel.classList.remove('hidden');
+  document.getElementById('run-editor-btn').classList.add('hidden');
+  document.getElementById('stop-editor-btn').classList.remove('hidden');
+
+  window.api.runScript(currentScriptPath);
+}
+
+// Single output listener for the running test (registered once).
+function initEditorOutputListener() {
+  window.api.onScriptOutput((data) => {
+    const panel = document.getElementById('editor-output');
+    const content = document.getElementById('editor-output-content');
+    const exitEl = document.getElementById('editor-exit');
+    if (!content) return;
+
+    if (data.stream === 'exit') {
+      exitEl.textContent = `exited with code ${data.code}`;
+      exitEl.className = data.code === 0 ? 'text-green-400' : 'text-red-400';
+      document.getElementById('run-editor-btn').classList.remove('hidden');
+      document.getElementById('stop-editor-btn').classList.add('hidden');
+      return;
+    }
+
+    const span = document.createElement('span');
+    span.textContent = data.data;
+    if (data.stream === 'stderr') span.className = 'text-red-300';
+    content.appendChild(span);
+    if (panel) panel.scrollTop = panel.scrollHeight;
+  });
 }
 
 // Load categories
 function loadCategories() {
   const categories = [
     { id: 'all', label: 'All Actions' },
-    { id: 'media', label: 'Media' },
-    { id: 'window', label: 'Window' },
-    { id: 'system', label: 'System' },
-    { id: 'apps', label: 'Apps' },
+    { id: 'examples', label: 'Examples' },
+    { id: 'buttons', label: 'Keys' },
+    { id: 'dials', label: 'Dials' },
+    { id: 'touch', label: 'Touch' },
     { id: 'dev', label: 'Developer' }
   ];
 
@@ -1544,7 +1868,7 @@ function loadCategories() {
   container.innerHTML = '';
 
   categories.forEach((cat, index) => {
-    const pill = document.createElement('div');
+    const pill = document.createElement('button');
     pill.className = `category-pill ${index === 0 ? 'active' : ''}`;
     pill.textContent = cat.label;
     pill.dataset.category = cat.id;
@@ -1560,7 +1884,7 @@ function loadCategories() {
 }
 
 // Load actions list from actual script files
-async function loadActions(filter = 'all') {
+async function loadActions(filter = document.querySelector('.category-pill.active')?.dataset.category || 'all') {
   const actionsList = document.getElementById('actions-list');
   actionsList.innerHTML = '<div class="p-4 text-center text-gray-400">Loading scripts...</div>';
 
@@ -1686,11 +2010,21 @@ async function loadActions(filter = 'all') {
       const item = document.createElement('div');
       item.className = 'action-item';
       item.dataset.scriptPath = action.path;
+      item.draggable = true;
+      item.addEventListener('dragstart', e => {
+        draggedAction = action.path;
+        e.dataTransfer.effectAllowed = 'copy';
+        e.dataTransfer.setData('text/plain', action.title);
+      });
+      item.addEventListener('dragend', () => {
+        draggedAction = null;
+        document.querySelectorAll('.drag-hover').forEach(el => el.classList.remove('drag-hover'));
+      });
 
       item.innerHTML = `
         <div class="action-icon cat-${action.category}">${actionIcon(action.category)}</div>
         <div class="action-info">
-          <div class="action-title">${action.title}</div>
+          <div class="action-title"></div>
           <div class="action-description">${action.description}</div>
         </div>
         <button class="preview-script-btn px-3 py-1.5 bg-[#171d28] hover:bg-[#232c3a] rounded text-xs transition-colors border border-[#232c3a]">
@@ -1698,6 +2032,7 @@ async function loadActions(filter = 'all') {
         </button>
       `;
 
+      item.querySelector('.action-title').textContent = action.title;
       // Click to assign script to selected element (but not on the preview button)
       item.addEventListener('click', (e) => {
         if (!e.target.classList.contains('preview-script-btn')) {
@@ -1714,6 +2049,7 @@ async function loadActions(filter = 'all') {
 
       actionsList.appendChild(item);
     });
+    document.getElementById('action-search')?.dispatchEvent(new Event('input'));
 
   } catch (error) {
     console.error('Error loading actions:', error);
@@ -1782,49 +2118,48 @@ async function assignScriptToElement(scriptPath) {
     return;
   }
 
-  if (scriptName === 'dial-macro-stepper.sh') {
-    // Assign directly - recording happens when dial is pressed
-    await assignScriptDirect(scriptPath);
-    return;
-  }
+  if (scriptName === 'dial-macro-stepper.sh') return assignMacroDial();
 
   // For scripts without parameters, assign directly
   await assignScriptDirect(scriptPath);
 }
 
+async function defaultButtonLabel(type, num, key, scriptPath) {
+  if (type !== 'button') return;
+  const base = `${dirs.buttons}/button-${num}`;
+  const existing = await window.api.readFile(base + '.txt');
+  if (existing.success && existing.content.trim()) return;
+  if (!existing.success && await window.api.fileExists(base + '.txt')) throw new Error('Could not read existing label');
+  if (key && await window.api.fileExists(base + '.sh')) return;
+  const item = Array.from(document.querySelectorAll('.action-item')).find(el => el.dataset.scriptPath === scriptPath);
+  const title = item?.querySelector('.action-title')?.textContent || scriptPath.split('/').pop().replace(/\.sh$/, '').replace(/[-_]/g, ' ');
+  const label = title.replace(/\b\w/g, ch => ch.toUpperCase());
+  const result = await window.api.writeFile(base + '.txt', label);
+  if (!result.success) throw new Error(result.error || 'Could not save the key label');
+}
+
 // Direct script assignment (no parameters needed)
-async function assignScriptDirect(scriptPath) {
+async function assignScriptDirect(scriptPath, key = selectedElement.type === 'dial' ? '-press' : '') {
   const { type, num } = selectedElement;
 
   try {
-    // Dials are gesture-specific (no plain dial-N.sh); default a generic
-    // assignment to the Press gesture. Buttons/touch use their base script.
-    let destPath;
-    if (type === 'dial') {
-      destPath = `${dirs.dials}/dial-${num}-press.sh`;
-    } else if (type === 'touch') {
-      destPath = `${dirs.touch}/touch-${num}.sh`;
-    } else {
-      destPath = `${dirs.buttons}/button-${num}.sh`;
-    }
-
-    await window.api.copyFile(scriptPath, destPath);
+    const dir = type === 'button' ? dirs.buttons : type === 'dial' ? dirs.dials : dirs.touch;
+    const destPath = `${dir}/${type}-${num}${key}.sh`;
+    const copy = await window.api.copyFile(scriptPath, destPath);
+    if (!copy.success) throw new Error(copy.error);
 
     // Make script executable
     const makeExecResult = await window.api.makeExecutable(destPath);
-    if (!makeExecResult.success) {
-      console.warn('Could not make script executable:', makeExecResult.error);
-    }
+    if (!makeExecResult.success) throw new Error(makeExecResult.error);
+    await resetSwipeCaption(destPath);
+    await defaultButtonLabel(type, num, key, scriptPath);
 
-    showToast(type === 'dial' ? 'Script assigned to Press!' : 'Script assigned!', 'success');
-
-    // Refresh the type-specific config panel so it reflects the new script.
-    // (The v2 panels rebuild their own DOM, so there is no shared script input.)
+    showToast(`Assigned to ${type} ${num} · ${getActionsForType(type).find(a => a.key === key).label}`, 'success');
     await showConfigPanel(type, num);
-
-    // Give daemon time to detect the change
-    await new Promise(resolve => setTimeout(resolve, 600));
-
+    if (type !== 'dial') await renderDeckPreview();
+    await loadActions();
+    const selected = document.querySelector(`#deck-preview [data-type="${type}"][data-num="${num}"]`);
+    selected?.classList.add('selected');
   } catch (error) {
     console.error('Assign script error:', error);
     showToast(`Error: ${error.message}`, 'error');
@@ -2066,6 +2401,8 @@ esac
       // Make executable
       await window.api.makeExecutable(destPath);
 
+      await defaultButtonLabel(type, num, '', scriptPath);
+      await renderDeckPreview();
       showToast('Script configured and assigned!', 'success');
 
       // Close modal
@@ -2227,64 +2564,182 @@ function showToast(message, type = 'info') {
 }
 
 // Setup event listeners
-// Open settings modal
-async function openSettings() {
-  const modal = document.getElementById('settings-modal');
-  if (!modal) return;
-
-  try {
-    // Load current autostart status
-    const autostartResult = await window.api.checkAutostart();
-    if (autostartResult.success) {
-      const toggle = document.getElementById('autostart-toggle');
-      if (toggle) {
-        toggle.checked = autostartResult.enabled;
-      }
-    }
-
-    // Try to load current brightness
-    const brightnessPath = `${dirs.streamdeck}/.brightness`;
-    const brightnessExists = await window.api.fileExists(brightnessPath);
-    if (brightnessExists) {
-      const brightnessResult = await window.api.readFile(brightnessPath);
-      if (brightnessResult.success) {
-        const brightnessHex = brightnessResult.content.trim();
-        const brightness = Math.round((parseInt(brightnessHex, 16) / 255) * 100);
-        const slider = document.getElementById('brightness-slider');
-        const value = document.getElementById('brightness-value');
-        if (slider) slider.value = brightness;
-        if (value) value.textContent = brightness + '%';
-      }
-    }
-  } catch (error) {
-    console.error('Error loading settings:', error);
-  }
-
-  modal.classList.remove('hidden');
+function settingsStatus(message, error = false) {
+  const status = document.getElementById('settings-status');
+  status.textContent = message;
+  status.classList.toggle('error', error);
 }
 
-// Close settings modal
-function closeSettings() {
+async function openSettings() {
   const modal = document.getElementById('settings-modal');
-  if (modal) {
-    modal.classList.add('hidden');
+  const toggle = document.getElementById('autostart-toggle');
+  const slider = document.getElementById('brightness-slider');
+  toggle.disabled = slider.disabled = true;
+  settingsStatus('Loading settings...');
+  modal.showModal();
+  try {
+    const systemd = !dirs.platform || dirs.platform === 'linux';
+    toggle.closest('label').hidden = !systemd;
+    modal.querySelector('.settings-service').hidden = !systemd;
+    const startup = systemd ? await window.api.checkAutostart() : { success: true };
+    if (startup.success) {
+      toggle.checked = startup.enabled;
+      toggle.disabled = false;
+    }
+    const path = `${dirs.streamdeck}/.brightness`;
+    let brightness = 100;
+    if (await window.api.fileExists(path)) {
+      const result = await window.api.readFile(path);
+      if (!result.success || !/^[0-9a-f]{1,2}$/i.test(result.content.trim())) {
+        throw new Error('Could not read brightness.');
+      }
+      brightness = Math.round(parseInt(result.content, 16) / 255 * 100);
+    }
+    slider.value = slider.defaultValue = brightness;
+    slider.disabled = false;
+    document.getElementById('brightness-value').textContent = brightness + '%';
+    settingsStatus(startup.success ? 'Changes save automatically.' : 'Could not read login settings.', !startup.success);
+  } catch (error) {
+    settingsStatus(error.message, true);
   }
+}
+
+function closeSettings() {
+  document.getElementById('settings-modal').close();
 }
 
 // --- Profiles ----------------------------------------------------------------
 
+let pageSettings = {};
+let draggingPage = null;
+
+async function savePages(changes) {
+  const updated = { ...pageSettings, ...changes };
+  const result = await window.api.writeFile(`${dirs.streamdeck}/.deck-pages.json`, JSON.stringify(updated, null, 2));
+  if (!result.success) {
+    showToast(result.error || 'Could not save page settings', 'error');
+    await loadProfiles();
+    return false;
+  }
+  pageSettings = updated;
+  if (changes.left || changes.right) await renderDeckPreview();
+  return true;
+}
+
+function renderPages(names, active) {
+  const strip = document.getElementById('page-strip');
+  strip.replaceChildren();
+  const pages = [...new Set([...(pageSettings.order || []), ...names])].filter(n => names.includes(n));
+  async function move(from, to) {
+    const order = [...pages];
+    order.splice(to, 0, ...order.splice(from, 1));
+    if (await savePages({ order })) renderPages(names, active);
+  }
+  for (const [i, name] of pages.entries()) {
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.textContent = name === 'default' ? 'Default' : name;
+    tab.title = 'Drag to reorder or use Alt + Left / Right';
+    tab.draggable = true;
+    tab.setAttribute('aria-pressed', String(name === active));
+    tab.onclick = () => switchToProfile(name);
+    tab.ondragstart = e => {
+      draggingPage = i;
+      e.dataTransfer.setData('text/plain', name);
+      e.dataTransfer.effectAllowed = 'move';
+    };
+    tab.ondragover = e => {
+      if (draggingPage === null) return;
+      e.preventDefault();
+      tab.classList.add('moving');
+    };
+    tab.ondragleave = () => tab.classList.remove('moving');
+    tab.ondragend = () => { draggingPage = null; };
+    tab.ondrop = e => {
+      e.preventDefault();
+      tab.classList.remove('moving');
+      if (draggingPage !== null && draggingPage !== i) move(draggingPage, i);
+      draggingPage = null;
+    };
+    tab.onkeydown = async e => {
+      if (!e.altKey || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+      e.preventDefault();
+      const to = i + (e.key === 'ArrowLeft' ? -1 : 1);
+      if (pages[to]) {
+        await move(i, to);
+        strip.children[to].focus();
+      }
+    };
+    strip.appendChild(tab);
+    if (name === active) tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  const input = document.getElementById('page-apps');
+  input.value = Object.entries(pageSettings.apps || {}).filter(([, page]) => page === active)
+    .map(([app]) => app).join(', ');
+  document.getElementById('bind-apps').onclick = async () => {
+    const apps = Object.fromEntries(Object.entries(pageSettings.apps || {}).filter(([, page]) => page !== active));
+    for (const app of input.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)) {
+      if (Object.hasOwn(apps, app) && !confirm(`Move ${app} from ${apps[app]} to ${active}?`)) return;
+      apps[app] = active;
+    }
+    if (await savePages({ apps })) {
+      document.querySelector('.page-rules').open = false;
+      showToast('App rules saved', 'success');
+    }
+  };
+}
+
+async function renderLongSwipes() {
+  const controls = document.getElementById('long-swipes');
+  controls.hidden = !device.touchscreen;
+  if (!device.touchscreen) return;
+  for (const direction of ['left', 'right']) {
+    const select = document.getElementById(`long-${direction}`);
+    const path = `${dirs.touch}/longswipe-${direction}.sh`;
+    const script = await window.api.readFile(path);
+    const caption = await swipeCaption(path, swipeLabels);
+    select.options[0].textContent = script.success ? (caption || 'Page action') : 'No action';
+    select.value = pageSettings[direction] || (direction === 'left' ? 'previous' : 'next');
+    select.title = script.success ? script.content.slice(0, 250) : 'Drop an action here';
+    select.onchange = () => savePages({ [direction]: select.value });
+    const label = select.parentElement;
+    label.ondragover = e => {
+      if (!draggedAction) return;
+      e.preventDefault();
+      label.classList.add('moving');
+    };
+    label.ondragleave = () => label.classList.remove('moving');
+    label.ondrop = async e => {
+      if (linkedSource("touch")) { e.preventDefault(); return showToast("Unlock touch zones first.", "info"); }
+      e.preventDefault();
+      label.classList.remove('moving');
+      const source = draggedAction;
+      if (!source || source === path) return;
+      if (/\/(open-link|play-macro)\.sh$/.test(source)) return showToast('Choose a ready-to-run action.', 'info');
+      if (script.success && !confirm(`Replace the full swipe ${direction} action on this page?`)) return;
+      const copy = await window.api.copyFile(source, path);
+      if (!copy.success) return showToast(copy.error, 'error');
+      const chmod = await window.api.makeExecutable(path);
+      if (!chmod.success) return showToast(chmod.error, 'error');
+      if (await savePages({ [direction]: 'script' })) {
+        await renderLongSwipes();
+        showToast(`Full swipe ${direction} assigned`, 'success');
+      }
+    };
+  }
+}
+
 async function loadProfiles() {
-  const sel = document.getElementById('profile-selector');
-  if (!sel) return;
   const res = await window.api.listProfiles();
   if (!res || !res.success) return;
-  sel.innerHTML = '';
-  for (const name of res.profiles) {
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name === 'default' ? 'Default' : name;
-    if (name === res.active) opt.selected = true;
-    sel.appendChild(opt);
+  const file = await window.api.readFile(`${dirs.streamdeck}/.deck-pages.json`);
+  try {
+    pageSettings = file.success ? JSON.parse(file.content) : {};
+    renderPages(res.profiles, res.active);
+    await renderLongSwipes();
+  } catch (error) {
+    showToast('Could not load page settings', 'error');
+    console.error(error);
   }
   const del = document.getElementById('delete-profile-btn');
   if (del) del.disabled = res.active === 'default';
@@ -2293,14 +2748,18 @@ async function loadProfiles() {
 async function switchToProfile(name) {
   const res = await window.api.switchProfile(name);
   if (!res || !res.success) { showToast(res?.error || 'Switch failed', 'error'); return; }
+  await refreshPage();
+}
+
+async function refreshPage() {
   // Element dirs are profile-aware; reload them and repaint for the new profile.
   dirs = await window.api.getDirectories();
+  await loadProfiles();
   await renderDeckPreview();
   // The open element panel belongs to the old profile - close it.
   document.getElementById('element-panel')?.classList.add('hidden');
   selectedElement = null;
-  await loadProfiles();
-  showToast(`Profile: ${name === 'default' ? 'Default' : name}`, 'success');
+  await loadActions();
 }
 
 function openNewProfileModal() {
@@ -2324,16 +2783,35 @@ async function confirmNewProfile() {
 }
 
 async function deleteCurrentProfile() {
-  const name = document.getElementById('profile-selector')?.value;
+  const name = dirs.profile;
   if (!name || name === 'default') { showToast('Cannot delete the default layout', 'info'); return; }
   if (!confirm(`Delete profile "${name}"? This removes profiles/${name}/ and its scripts.`)) return;
   const res = await window.api.deleteProfile(name);
   if (!res || !res.success) { showToast(res?.error || 'Delete failed', 'error'); return; }
+  const apps = Object.fromEntries(Object.entries(pageSettings.apps || {}).filter(([, page]) => page !== name));
+  await savePages({ apps, order: (pageSettings.order || []).filter(n => n !== name) });
   showToast(`Deleted ${name}`, 'success');
   await switchToProfile('default');
 }
 
 function setupEventListeners() {
+  document.getElementById('detect-app').onclick = async e => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      for (let seconds = 4; seconds; seconds--) {
+        button.textContent = `Switch apps · ${seconds}s`;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      const app = await window.api.focusedApp();
+      if (!app) return showToast('Could not detect the app. Enter its window class manually.', 'error');
+      const input = document.getElementById('page-apps');
+      input.value = [...new Set([...input.value.split(',').map(s => s.trim()).filter(Boolean), app])].join(', ');
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Detect app';
+    }
+  };
   // Close panel button
   document.getElementById('close-element-panel')?.addEventListener('click', () => {
     const panel = document.getElementById('element-panel');
@@ -2354,7 +2832,6 @@ function setupEventListeners() {
   document.getElementById('save-element-btn')?.addEventListener('click', saveElementConfig);
 
   // Profiles
-  document.getElementById('profile-selector')?.addEventListener('change', (e) => switchToProfile(e.target.value));
   document.getElementById('add-profile-btn')?.addEventListener('click', openNewProfileModal);
   document.getElementById('delete-profile-btn')?.addEventListener('click', deleteCurrentProfile);
   document.getElementById('close-new-profile')?.addEventListener('click', closeNewProfileModal);
@@ -2389,10 +2866,25 @@ function setupEventListeners() {
   document.getElementById('edit-script-btn')?.addEventListener('click', openCodeEditor);
   document.getElementById('clear-script-btn')?.addEventListener('click', clearScript);
 
+  document.getElementById('editor-undo').onclick = () => { codeEditor.undo(); codeEditor.focus(); };
+  document.getElementById('editor-redo').onclick = () => { codeEditor.redo(); codeEditor.focus(); };
+  document.getElementById('editor-next').onclick = () => findInScript();
+  document.getElementById('editor-previous').onclick = () => findInScript(true);
+  document.getElementById('editor-find').onkeydown = e => {
+    if (e.key === 'Enter') findInScript(e.shiftKey);
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      codeEditor.focus();
+    }
+  };
+
   // Code editor buttons
   document.getElementById('close-editor')?.addEventListener('click', closeCodeEditor);
   document.getElementById('cancel-editor-btn')?.addEventListener('click', closeCodeEditor);
   document.getElementById('save-editor-btn')?.addEventListener('click', saveCodeEditor);
+  document.getElementById('run-editor-btn')?.addEventListener('click', runCurrentScript);
+  document.getElementById('stop-editor-btn')?.addEventListener('click', () => window.api.stopScript());
+  initEditorOutputListener();
 
   // Close editor when clicking outside
   document.getElementById('code-editor-modal')?.addEventListener('click', (e) => {
@@ -2429,7 +2921,8 @@ function setupEventListeners() {
 
   // Close settings when clicking outside
   document.getElementById('settings-modal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'settings-modal') {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
       closeSettings();
     }
   });
@@ -2439,13 +2932,13 @@ function setupEventListeners() {
     try {
       const result = await window.api.toggleAutostart(e.target.checked);
       if (result.success) {
-        showToast(`Autostart ${e.target.checked ? 'enabled' : 'disabled'}`, 'success');
+        settingsStatus(`Autostart ${e.target.checked ? 'enabled' : 'disabled'}`);
       } else {
-        showToast(`Failed to change autostart: ${result.error}`, 'error');
+        settingsStatus(`Failed to change autostart: ${result.error}`, true);
         e.target.checked = !e.target.checked;
       }
     } catch (error) {
-      showToast(`Error: ${error.message}`, 'error');
+      settingsStatus(`Error: ${error.message}`, true);
       e.target.checked = !e.target.checked;
     }
   });
@@ -2465,13 +2958,16 @@ function setupEventListeners() {
       const result = await window.api.writeFile(brightnessPath, brightnessHex);
 
       if (result.success) {
-        showToast(`Brightness set to ${brightness}%`, 'success');
+        e.target.defaultValue = brightness;
+        settingsStatus(`Brightness set to ${brightness}%`);
         // Daemon will detect the file change and apply brightness automatically
       } else {
-        showToast(`Failed to set brightness: ${result.error}`, 'error');
+        throw new Error(result.error);
       }
     } catch (error) {
-      showToast(`Error: ${error.message}`, 'error');
+      e.target.value = e.target.defaultValue;
+      document.getElementById('brightness-value').textContent = e.target.value + '%';
+      settingsStatus(`Could not save brightness: ${error.message}`, true);
     }
   });
 
@@ -2485,18 +2981,18 @@ function setupEventListeners() {
       const result = await window.api.restartDaemon();
 
       if (result.success) {
-        showToast('Daemon restarted successfully', 'success');
-        btn.textContent = 'Restart Stream Deck Daemon';
+        settingsStatus('Daemon restarted successfully');
+        btn.textContent = 'Restart service';
       } else {
-        showToast(`Failed to restart daemon: ${result.error}`, 'error');
-        btn.textContent = 'Restart Stream Deck Daemon';
+        settingsStatus(`Failed to restart daemon: ${result.error}`, true);
+        btn.textContent = 'Restart service';
       }
 
       btn.disabled = false;
     } catch (error) {
-      showToast(`Error: ${error.message}`, 'error');
+      settingsStatus(`Error: ${error.message}`, true);
       const btn = document.getElementById('restart-daemon-btn');
-      btn.textContent = 'Restart Stream Deck Daemon';
+      btn.textContent = 'Restart service';
       btn.disabled = false;
     }
   });
@@ -2509,7 +3005,7 @@ function setupEventListeners() {
       const command = 'konsole -e bash -c "journalctl --user -u streamdeck -f" &';
       await window.api.execCommand(command);
     } catch (error) {
-      showToast(`Error opening logs: ${error.message}`, 'error');
+      settingsStatus(`Error opening logs: ${error.message}`, true);
     }
   });
 
@@ -2551,17 +3047,11 @@ function setupEventListeners() {
   document.addEventListener('keydown', (e) => {
     // Escape to close modals
     if (e.key === 'Escape') {
+      if (document.getElementById('settings-modal').open) return;
       // Close script preview modal
       const scriptPreviewModal = document.getElementById('script-preview-modal');
       if (scriptPreviewModal && !scriptPreviewModal.classList.contains('hidden')) {
         closeScriptPreview();
-        return;
-      }
-
-      // Close settings modal
-      const settingsModal = document.getElementById('settings-modal');
-      if (settingsModal && !settingsModal.classList.contains('hidden')) {
-        closeSettings();
         return;
       }
 
@@ -2594,7 +3084,18 @@ function setupEventListeners() {
     }
 
     // Ctrl+S to save
-    if (e.ctrlKey && e.key === 's') {
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+      // When the script editor is open, its own Ctrl+S saves the script -
+      // don't also fire the element-config save (which reads inputs not in
+      // the editor and would throw).
+      const editorModal = document.getElementById('code-editor-modal');
+      if (editorModal && !editorModal.classList.contains('hidden')) {
+        if (!e.defaultPrevented) {
+          e.preventDefault();
+          saveCodeEditor();
+        }
+        return;
+      }
       e.preventDefault();
       if (selectedElement) {
         saveElementConfig();
@@ -2961,126 +3462,111 @@ document.getElementById('icon-search')?.addEventListener('input', (e) => {
   renderIconGrid();
 });
 
-function setupDragAndDrop(element, type, num) {
-  const dropZones = createDropZones(type, num);
-  element.appendChild(dropZones);
-  
-  element.addEventListener('dragenter', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    element.classList.add('drag-hover');
-  });
-  
-  element.addEventListener('dragleave', (e) => {
-    e.preventDefault();
-    if (!element.contains(e.relatedTarget)) {
-      element.classList.remove('drag-hover', 'drag-over');
-    }
-  });
-  
-  element.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    element.classList.add('drag-over');
-  });
-  
-  element.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    element.classList.remove('drag-hover', 'drag-over');
-    
-    const files = Array.from(e.dataTransfer.files);
-    if (files.length > 0) {
-      await handleFileDrop(files[0], type, num, null);
-    }
-  });
-  
-  document.addEventListener('dragend', () => {
-    element.classList.remove('drag-hover', 'drag-over');
-  });
-}
+let draggedAction = null;
 
-function createDropZones(type, num) {
-  const container = document.createElement('div');
-  container.className = 'drop-zones';
-  
-  const actions = getActionsForType(type);
-  
-  actions.forEach(action => {
-    const zone = document.createElement('div');
-    zone.className = 'drop-zone';
-    zone.textContent = action.label;
-    zone.dataset.action = action.key;
-    zone.dataset.type = type;
-    zone.dataset.num = num;
-    
-    zone.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
-    
-    zone.addEventListener('dragenter', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    
-    zone.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      zone.style.background = 'rgba(16, 185, 129, 0.95)';
-    });
-    
-    zone.addEventListener('dragleave', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      zone.style.background = 'rgba(14, 122, 254, 0.95)';
-    });
-    
-    zone.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      
-      zone.classList.add('active');
-      zone.style.background = 'rgba(16, 185, 129, 0.95)';
-      
-      const files = Array.from(e.dataTransfer.files);
-      if (files.length > 0) {
-        await handleFileDrop(files[0], type, num, action.key);
-      }
-      
-      const parent = zone.closest('[data-type][data-num]');
-      if (parent) {
-        parent.classList.remove('drag-hover', 'drag-over');
-      }
-      
-      setTimeout(() => {
-        zone.classList.remove('active');
-        zone.style.background = 'rgba(14, 122, 254, 0.95)';
-      }, 500);
-    });
-    
-    container.appendChild(zone);
+function setupDragAndDrop(element, type, num) {
+  if (linkedSource(type)) {
+    element.classList.add("linked-control");
+    element.title = "Locked to " + linkedSource(type);
+    element.ondragover = element.ondrop = e => e.preventDefault();
+    return;
+  }
+  element.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    selectedElement = { element, type, num };
+    const dir = type === 'button' ? dirs.buttons : type === 'dial' ? dirs.dials : dirs.touch;
+    openCodeEditor(`${dir}/${type}-${num}${type === 'dial' ? '-press' : ''}.sh`);
   });
-  
-  return container;
+  const overlay = document.createElement('div');
+  overlay.className = 'drop-zones';
+  for (const action of getActionsForType(type)) {
+    const target = document.createElement('div');
+    target.className = 'drop-zone';
+    target.dataset.action = action.key;
+    target.textContent = action.label;
+    overlay.appendChild(target);
+  }
+  element.appendChild(overlay);
+
+  function clear() {
+    element.classList.remove('drag-hover');
+    overlay.querySelector('.active')?.classList.remove('active');
+  }
+
+  element.addEventListener('dragover', e => {
+    if (!draggedAction && !e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    element.classList.add('drag-hover');
+    overlay.querySelector('.active')?.classList.remove('active');
+    e.target.closest('.drop-zone')?.classList.add('active');
+  });
+  element.addEventListener('dragleave', e => {
+    if (!element.contains(e.relatedTarget)) clear();
+  });
+  element.addEventListener('drop', async e => {
+    e.preventDefault();
+    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.drop-zone');
+    clear();
+    if (!target || !overlay.contains(target)) return;
+    const key = target.dataset.action;
+    const path = draggedAction;
+    const file = e.dataTransfer.files[0];
+    if (!path && !file) return;
+    const dir = type === 'button' ? dirs.buttons : type === 'dial' ? dirs.dials : dirs.touch;
+    const dest = `${dir}/${type}-${num}${key}.sh`;
+    if (file && type !== 'dial' && /\.(svg|png|jpe?g)$/i.test(file.name)) {
+      const base = `${dir}/${type}-${num}`;
+      const old = await findImageFile(base);
+      const image = `${base}.${file.name.split('.').pop().toLowerCase()}`;
+      if (!file.path || file.path === image) return;
+      if (old && !confirm(`Replace the image for ${type} ${num}?`)) return;
+      const copy = await window.api.copyFile(file.path, image);
+      if (!copy.success) return showToast(copy.error, 'error');
+      if (old && old !== image) {
+        const removed = await window.api.deleteFile(old);
+        if (!removed.success) return showToast(removed.error, 'error');
+      }
+      await renderDeckPreview();
+      showToast('Image updated', 'success');
+      return;
+    }
+    if (path === dest) return;
+    if (path?.endsWith('/dial-macro-stepper.sh')) {
+      selectedElement = { element, type, num };
+      return assignMacroDial();
+    }
+    const special = path && /\/(open-link|play-macro)\.sh$/.test(path);
+    if (special && (key || type !== 'button')) {
+      showToast('This template requires a button press target.', 'info');
+      return;
+    }
+    if (await window.api.fileExists(dest) &&
+        !confirm(`Replace ${type} ${num} (${target.textContent}) with ${path?.split('/').pop() || file.name}?`)) return;
+    selectedElement = { element, type, num };
+    if (special) await assignScriptToElement(path);
+    else if (path) await assignScriptDirect(path, key);
+    else await handleFileDrop(file, type, num, key);
+  });
 }
 
 function getActionsForType(type) {
   if (type === 'button') {
     return [
       { key: '', label: 'Press' },
-      { key: '-longpress', label: 'Long' }
+      { key: '-longpress', label: 'Hold' }
     ];
   } else if (type === 'dial') {
     return [
       { key: '-cw', label: 'CW' },
       { key: '-ccw', label: 'CCW' },
       { key: '-press', label: 'Press' },
-      { key: '-longpress', label: 'Long' }
+      { key: '-longpress', label: 'Hold' }
     ];
   } else if (type === 'touch') {
     return [
       { key: '', label: 'Tap' },
-      { key: '-longpress', label: 'Long' },
+      { key: '-longpress', label: 'Hold' },
       { key: '-swipe-up', label: '↑' },
       { key: '-swipe-down', label: '↓' },
       { key: '-swipe-left', label: '←' },
@@ -3095,26 +3581,32 @@ async function handleFileDrop(file, type, num, actionKey) {
   
   const filePath = file.path;
   const fileName = file.name;
-  
+  if (!filePath) return showToast('Drop a local file from your file manager.', 'error');
+  const quoted = "'" + filePath.replaceAll("'", "'\\''") + "'";
+
   let appInfo = null;
   
-  if (fileName.endsWith('.desktop')) {
+  if (dirs.platform === 'darwin' && fileName.endsWith('.app')) {
+    appInfo = { name: fileName.slice(0, -4), exec: `open ${quoted}` };
+  } else if (fileName.endsWith('.desktop')) {
     appInfo = await parseDesktopFile(filePath);
   } else if (fileName.endsWith('.exe')) {
     appInfo = {
       name: fileName.replace('.exe', ''),
-      exec: `wine "${filePath}"`,
+      exec: dirs.platform === 'win32' ? quoted : `wine ${quoted}`,
       icon: null
     };
+  } else if (fileName.endsWith('.sh')) {
+    appInfo = { name: fileName, exec: `bash ${quoted}` };
   } else if (file.type.startsWith('application/') || !file.type) {
     appInfo = {
       name: fileName,
-      exec: `"${filePath}"`,
+      exec: quoted,
       icon: null
     };
   }
   
-  if (appInfo) {
+  if (appInfo?.exec) {
     await autoConfigureApp(appInfo, type, num, actionKey);
   } else {
     showToast('Unsupported file type', 'error');
@@ -3136,6 +3628,7 @@ async function parseDesktopFile(filePath) {
     };
     
     for (const line of lines) {
+      if (line.startsWith('[') && line.trim() !== '[Desktop Entry]') break;
       if (line.startsWith('Name=')) {
         appInfo.name = line.substring(5).trim();
       } else if (line.startsWith('Exec=')) {
@@ -3166,16 +3659,19 @@ async function autoConfigureApp(appInfo, type, num, actionKey) {
     const scriptPath = `${dir}/${prefix}-${num}${suffix}.sh`;
     const scriptContent = `#!/bin/bash\n${appInfo.exec}\n`;
     
-    await window.api.writeFile(scriptPath, scriptContent);
-    await window.api.makeExecutable(scriptPath);
+    const write = await window.api.writeFile(scriptPath, scriptContent);
+    if (!write.success) throw new Error(write.error);
+    const chmod = await window.api.makeExecutable(scriptPath);
+    if (!chmod.success) throw new Error(chmod.error);
+    await resetSwipeCaption(scriptPath);
     
-    if (appInfo.icon) {
+    if (appInfo.icon && !actionKey && !await findImageFile(`${dir}/${prefix}-${num}`)) {
       await copyIconForApp(appInfo.icon, type, num);
     }
     
     if (appInfo.name && !actionKey) {
       const labelPath = `${dir}/${prefix}-${num}.txt`;
-      await window.api.writeFile(labelPath, appInfo.name);
+      if (!await window.api.fileExists(labelPath)) await window.api.writeFile(labelPath, appInfo.name);
     }
     
     showToast(`${appInfo.name} configured!`, 'success');
@@ -3209,7 +3705,7 @@ async function copyIconForApp(iconPath, type, num) {
       '/usr/share/icons/hicolor/128x128/apps',
       '/usr/share/icons/hicolor/256x256/apps',
       '/usr/share/pixmaps',
-      `${process.env.HOME}/.local/share/icons`
+      `${dirs.home}/.local/share/icons`
     ];
     
     for (const iconDir of iconDirs) {
@@ -3233,3 +3729,301 @@ if (document.readyState === 'loading') {
 } else {
   init();
 }
+function linkedSource(type) {
+  return dirs.links?.[{button:'buttons', dial:'dials', touch:'touchscreen'}[type]];
+}
+
+const syncDialog = document.querySelector('#sync');
+const syncPage = document.querySelector('#sync-page');
+const syncSource = document.querySelector('#sync-source');
+const syncNote = document.querySelector('#sync-note');
+
+document.querySelector('#sync-open').onclick = async () => {
+  const { profiles } = await window.api.listProfiles();
+  if (!profiles?.length || profiles.length < 2) return showToast('Create another page first.', 'info');
+  syncPage.replaceChildren(...profiles.map(name => new Option(name, name)));
+  syncPage.value = dirs.profile === 'default' ? profiles[1] : dirs.profile;
+  syncPage.onchange = () => {
+    syncNote.textContent = '';
+    syncSource.replaceChildren(...profiles.filter(name => name !== syncPage.value).map(name => new Option(name, name)));
+    renderSyncGroups();
+  };
+  syncPage.onchange();
+  syncDialog.showModal();
+};
+
+async function renderSyncGroups() {
+  const page = syncPage.value;
+  const container = document.querySelector('#sync-groups');
+  container.replaceChildren();
+  const state = await window.api.pageControls({ page });
+  if (page !== syncPage.value) return;
+  if (!state.success) {
+    syncNote.textContent = state.error;
+    return;
+  }
+  for (const [group, title, count] of [
+    ['buttons', 'Buttons', device.buttons], ['touchscreen', 'Touch zones', device.touchscreen?.zones], ['dials', 'Dials', device.dials]
+  ]) {
+    if (!count) continue;
+    const linked = state.links[group];
+    const row = document.createElement('div');
+    row.className = 'studio-line';
+    row.innerHTML = '<strong></strong><select></select><button>Copy once</button><button class="primary"></button>';
+    const [name, slot, copy, lock] = row.children;
+    name.textContent = title;
+    slot.setAttribute('aria-label', title);
+    slot.add(new Option('All', ''));
+    for (let i = 1; i <= count; i++) slot.add(new Option('#' + i, i));
+    copy.hidden = slot.hidden = Boolean(linked);
+    lock.textContent = linked ? 'Unlock from ' + linked : 'Lock all';
+    lock.disabled = page === 'default';
+    if (lock.disabled) lock.title = 'Default can receive copies only';
+    const run = async operation => {
+      const source = syncSource.value;
+      const number = operation === 'copy' && slot.value ? Number(slot.value) : null;
+      if (operation === 'copy' && !confirm('Replace ' + title + ' ' + (number || '(all)') + ' on ' + page + ' with copies from ' + source + '?')) return;
+      syncDialog.querySelectorAll('select, #sync-groups button').forEach(el => el.disabled = true);
+      const result = await window.api.pageControls({page, group, operation, source, number});
+      syncNote.textContent = result.success ? (result.backup ? 'Originals saved in ' + result.backup : 'Updated ' + page) : result.error;
+      syncPage.disabled = syncSource.disabled = false;
+      await renderSyncGroups();
+      if (result.success) await refreshPage();
+    };
+    copy.onclick = () => run('copy');
+    lock.onclick = () => run(linked ? 'unlink' : 'link');
+    container.append(row);
+  }
+}
+
+document.querySelector('#studio-open').onclick = async () => {
+  const modal = document.querySelector('#effects');
+  const get = id => modal.querySelector('#' + id);
+  const path = dirs.streamdeck + '/.deck-effects.json';
+  const file = await window.api.readFile(path);
+  let settings = {};
+  try {
+    if (file.success) settings = JSON.parse(file.content);
+  } catch {
+    return showToast('Check the JSON in .deck-effects.json.', 'error');
+  }
+  const urlPath = dirs.home + '/.streamdeckpro-urls.json';
+  const services = ['ha', 'todizzle'];
+  let savedUrls = {};
+  if (await window.api.fileExists(urlPath)) {
+    try {
+      savedUrls = JSON.parse((await window.api.readFile(urlPath)).content);
+    } catch {
+      return showToast('Could not read the local service URLs.', 'error');
+    }
+  }
+  for (const service of services) {
+    const input = get(service + '-url');
+    input.value = savedUrls[service] || '';
+    input.oninput = () => { get('studio-note').textContent = device.device_type; };
+  }
+  const auth = dirs.platform === 'linux' && typeof window.api.badgeAuth === 'function';
+  get('badge-access').hidden = !auth;
+  const resultText = get('badge-result');
+  const authErrors = {
+    Token: 'Enter a token first.',
+    URL: 'Enter the server URL first.',
+    Auth: 'Token rejected. Check the token and permissions.',
+    Missing: 'Check the entity or checklist ID.',
+    Offline: 'Cannot reach the server. Check the URL and network.',
+    Keyring: 'Cannot access the desktop keyring. Check that it is unlocked.'
+  };
+  const originFor = service => get(service + '-url').value.trim().replace(/\/$/, '') ||
+    (service === 'todizzle' ? 'https://todizzle.life' : '');
+  function clearTokens() {
+    for (const service of services) get(service + '-token').value = '';
+    resultText.textContent = '';
+  }
+  clearTokens();
+  modal.onclose = clearTokens;
+  async function checkSaved(service) {
+    const input = get(service + '-token');
+    const origin = originFor(service);
+    const state = origin ? await window.api.badgeAuth({action:'status', service, origin}) : {};
+    if (origin !== originFor(service)) return;
+    input.dataset.saved = state.saved ? 'yes' : 'no';
+    input.placeholder = state.saved ? 'Saved • enter to replace' : service === 'ha' ? 'Long-lived access token' : 'API token';
+    if (source.value === service) get('badge-remove').hidden = !state.saved;
+  }
+  const tiles = settings.tiles || {};
+  const hasStrip = Boolean(device.touchscreen);
+  get('studio-note').textContent = device.device_type;
+  get('alerts').hidden = dirs.platform !== 'linux';
+  get('alerts-help').textContent = 'Anyone nearby can read previews for four seconds. Controls stay active.';
+  const placement = get('placement');
+  placement.replaceChildren();
+  if (hasStrip) {
+    placement.add(new Option('Whole deck', 'deck'));
+    placement.add(new Option('Full strip only', 'strip'));
+    for (let i = 1; i <= device.touchscreen.zones; i++) placement.add(new Option('Touch zone ' + i, 'zone-' + i));
+  }
+  placement.add(new Option('All keys', 'keys'));
+  for (let i = 1; i <= device.buttons; i++) placement.add(new Option('Key ' + i, 'key-' + i));
+  placement.value = settings.placement || (hasStrip ? 'deck' : 'keys');
+  if (placement.selectedIndex < 0) placement.selectedIndex = 0;
+  get('fade').checked = settings.fade !== false;
+  get('notifications').checked = Boolean(settings.notifications);
+  get('notifications').onchange = () => { get('alert-options').hidden = !get('notifications').checked; };
+  get('notifications').onchange();
+  get('art-fps').value = settings.fps || 12;
+  get('art-speed').value = settings.speed || 1;
+  get('motion').checked = Boolean(settings.motion);
+  get('motion').onchange = () => { get('motion-options').hidden = get('drift').hidden || !get('motion').checked; };
+  function theme(value) {
+    settings.art = value;
+    get('drift').hidden = !['aurora', 'sunset'].includes(value);
+    get('motion').onchange();
+    get('art-help').textContent = value === 'custom' ? settings.file :
+      'One background across ' + device.buttons + ' keys' + (hasStrip ? ' and the display strip' : '') + '. Bright labels stay visible.';
+    for (const btn of get('themes').children) btn.setAttribute('aria-pressed', String(btn.dataset.art === value));
+  }
+  for (const btn of get('themes').children) btn.onclick = async () => {
+    if (btn.dataset.art === 'custom') {
+      const choice = await window.api.browseFile({properties:['openFile'], filters:[{name:'Image', extensions:['png','jpg','jpeg','webp']}]});
+      if (!choice.filePaths?.length) return;
+      settings.file = choice.filePaths[0];
+    }
+    theme(btn.dataset.art);
+  };
+  theme(settings.art || 'off');
+  const key = get('tile-key'), source = get('tile-source'), field = get('tile-value');
+  key.replaceChildren();
+  for (let i = 1; i <= device.buttons; i++) key.add(new Option('Key ' + i, i));
+  function describeTile() {
+    resultText.textContent = '';
+    get('badge-test').hidden = !services.includes(source.value);
+    get('badge-remove').hidden = get(source.value + '-token')?.dataset.saved !== 'yes';
+    get('tile-label').hidden = !source.value;
+    if (source.value === 'todizzle') {
+      get('tile-label').querySelector('span').textContent = 'Checklist ID';
+      field.placeholder = '42';
+      get('tile-help').textContent = auth ? 'Unchecked items refresh every 30 seconds. Default server is todizzle.life.' : 'Set SDP_TODIZZLE_TOKEN in the daemon environment.';
+      return;
+    }
+    const ha = source.value === 'ha';
+    get('tile-label').querySelector('span').textContent = ha ? 'Entity ID' : 'Field';
+    field.placeholder = ha ? 'light.office' : 'tasks';
+    get('tile-help').textContent = ha ? (auth ? 'Create a long-lived access token in Home Assistant under Profile → Security.' : 'Set SDP_HA_TOKEN in the daemon environment.') :
+      source.value ? 'Read a field from .deck-status.json in the project folder. Example: {"tasks":"3 left"}' :
+      'Show a value on this key across all pages. Pressing it still runs its script.';
+  }
+  key.onchange = () => {
+    const value = tiles[key.value] || '';
+    source.value = value.startsWith('ha:') ? 'ha' : value.startsWith('todizzle:') ? 'todizzle' : value ? 'local' : '';
+    field.value = value.replace(/^(ha|todizzle):/, '');
+    describeTile();
+  };
+  field.oninput = () => {
+    resultText.textContent = '';
+    delete tiles[key.value];
+    if (field.value.trim() && source.value) tiles[key.value] = (source.value === 'local' ? '' : source.value + ':') + field.value.trim();
+  };
+  source.onchange = () => { field.value = ''; field.oninput(); describeTile(); };
+  key.onchange();
+  function validatedUrls() {
+    const urls = {};
+    for (const service of services) {
+      const input = get(service + '-url');
+      const raw = input.value.trim();
+      if (!raw) continue;
+      try {
+        const url = new URL(raw);
+        const local = service === 'ha' && url.protocol === 'http:' &&
+          (/^(localhost|.*\.(lan|local|home\.arpa))$/i.test(url.hostname) ||
+           /^(10|127|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.\d/.test(url.hostname) && /^([0-9]+\.){3}[0-9]+$/.test(url.hostname));
+        if ((!local && url.protocol !== 'https:') || !/^https?:\/\/[^/?#@\\\s]+\/?$/i.test(raw) || url.port === '0') throw new Error();
+        urls[service] = url.origin;
+      } catch {
+        get('studio-note').textContent = service === 'ha'
+          ? 'Use HTTPS or a local HTTP address (.lan, .local, .home.arpa, localhost or private IPv4). Omit paths and credentials.'
+          : 'Todizzle requires HTTPS without a path or credentials.';
+        input.focus();
+        return;
+      }
+    }
+    return urls;
+  }
+  if (auth) {
+    for (const service of services) {
+      checkSaved(service);
+      const url = get(service + '-url');
+      const token = get(service + '-token');
+      url.onchange = () => checkSaved(service);
+      url.oninput = () => {
+        token.value = '';
+        token.dataset.saved = 'no';
+        token.placeholder = 'Enter token';
+        if (source.value === service) get('badge-remove').hidden = true;
+        resultText.textContent = '';
+        get('studio-note').textContent = device.device_type;
+      };
+      token.oninput = () => { resultText.textContent = ''; };
+    }
+    const runAuth = async action => {
+      const urls = validatedUrls();
+      const service = source.value;
+      if (!urls || !services.includes(service)) return;
+      const origin = urls[service] || originFor(service);
+      if (!origin) return resultText.textContent = authErrors.URL;
+      if (action === 'remove' && !confirm('Remove the saved token for ' + origin + ' from all keys?')) return;
+      const token = get(service + '-token');
+      const target = field.value.trim();
+      resultText.textContent = action === 'test' ? 'Testing…' : 'Removing…';
+      const response = await window.api.badgeAuth({action, service, origin, target, token: token.value.trim()});
+      if (action === 'remove' && response.success) {
+        token.value = '';
+        await checkSaved(service);
+      }
+      if (service !== source.value || target !== field.value.trim() || origin !== originFor(service)) return;
+      resultText.textContent = response.success ? (action === 'test' ? 'Connected' : 'Token removed') :
+        authErrors[response.message] || authErrors.Offline;
+    };
+    get('badge-test').onclick = () => runAuth('test');
+    get('badge-remove').onclick = () => runAuth('remove');
+  }
+  get('effects-save').onclick = async () => {
+    const urls = validatedUrls();
+    if (!urls) return;
+    if (source.value && !field.value.trim()) return field.focus();
+    for (const [index, value] of Object.entries(tiles)) {
+      if (value.startsWith('todizzle:') && !/^todizzle:[1-9][0-9]*$/.test(value)) {
+        get('studio-note').textContent = 'Check the list ID on key ' + index;
+        return;
+      }
+      if (value.startsWith('ha:') && !/^ha:[a-z0-9_]+\.[a-z0-9_]+$/.test(value)) {
+        get('studio-note').textContent = 'Check the entity on key ' + index;
+        return;
+      }
+    }
+    if (auth) {
+      for (const service of services) {
+        const input = get(service + '-token');
+        const token = input.value.trim();
+        if (!token) continue;
+        const origin = urls[service] || originFor(service);
+        if (!origin) return resultText.textContent = authErrors.URL;
+        const saved = await window.api.badgeAuth({action:'save', service, origin, token});
+        if (!saved.success) return resultText.textContent = authErrors[saved.message] || authErrors.Keyring;
+        input.value = '';
+      }
+    }
+    if (services.some(service => urls[service] !== savedUrls[service])) {
+      const saved = await window.api.writeFile(urlPath, JSON.stringify(urls, null, 2));
+      if (!saved.success) return get('studio-note').textContent = saved.error;
+      savedUrls = urls;
+    }
+    const result = await window.api.writeFile(path, JSON.stringify({...settings, tiles,
+      placement: placement.value, fade: get('fade').checked,
+      fps: Number(get('art-fps').value), speed: Number(get('art-speed').value),
+      notifications: get('notifications').checked, motion: get('motion').checked}, null, 2));
+    if (!result.success) return get('studio-note').textContent = result.error;
+    modal.close();
+    showToast('Deck studio saved', 'success');
+  };
+  modal.showModal();
+};

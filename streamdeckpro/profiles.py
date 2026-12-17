@@ -16,7 +16,10 @@ That lets the daemon hand one object to the event dispatcher, watcher, and
 renderer wherever they previously read ``config``.
 """
 
+import json
 import logging
+
+from .page_controls import resolve_group, page_root
 
 
 class ProfileManager:
@@ -42,13 +45,16 @@ class ProfileManager:
 
     def _profile_root(self):
         name = self.active_profile_name()
-        if name == self.DEFAULT:
-            return self._config.SDP_HOME
-        root = self._config.PROFILES_DIR / name
-        if not root.is_dir():
-            logging.warning(f"Profile '{name}' has no directory; using default")
-            return self._config.SDP_HOME
-        return root
+        try:
+            return page_root(self, name)
+        except (ValueError, OSError):
+            return self.SDP_HOME
+
+    def _group(self, group):
+        try:
+            return resolve_group(self, self.active_profile_name(), group)
+        except (ValueError, OSError):
+            return self._profile_root() / group
 
     def list_profiles(self):
         """['default', ...named profiles...] sorted, default always first."""
@@ -58,19 +64,44 @@ class ProfileManager:
             names += sorted(p.name for p in profiles_dir.iterdir() if p.is_dir())
         return names
 
+    def page_settings(self):
+        try:
+            settings = json.loads((self.SDP_HOME / '.deck-pages.json').read_text())
+            return settings if isinstance(settings, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def navigate(self, direction):
+        """Return False to dispatch the page's existing long-swipe script."""
+        settings = self.page_settings()
+        mode = settings.get(direction, 'previous' if direction == 'left' else 'next')
+        if mode not in ('next', 'previous'):
+            return False
+        names = self.list_profiles()
+        if len(names) < 2:
+            return False
+        order = settings.get('order', [])
+        pages = list(dict.fromkeys(n for n in order if n in names)) if isinstance(order, list) else []
+        pages.extend(n for n in names if n not in pages)
+        current = self.active_profile_name()
+        if current in pages:
+            offset = 1 if mode == 'next' else -1
+            self.PROFILE_FILE.write_text(pages[(pages.index(current) + offset) % len(pages)])
+        return True
+
     # --- profile-aware element dirs (override the wrapped config) ------------
 
     @property
     def BUTTONS_DIR(self):
-        return self._profile_root() / "buttons"
+        return self._group("buttons")
 
     @property
     def DIALS_DIR(self):
-        return self._profile_root() / "dials"
+        return self._group("dials")
 
     @property
     def TOUCH_DIR(self):
-        return self._profile_root() / "touchscreen"
+        return self._group("touchscreen")
 
     # --- everything else is the wrapped config -------------------------------
 

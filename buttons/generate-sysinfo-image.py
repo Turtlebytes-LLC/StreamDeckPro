@@ -9,11 +9,12 @@ Usage:
 """
 
 import subprocess
+import os
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 BUTTON_SIZE = (120, 120)
-SCRIPT_DIR = Path(__file__).parent
+SCRIPT_DIR = Path(os.environ.get("SDP_BUTTONS_DIR", Path(__file__).parent))
 OUTPUT_PATH = SCRIPT_DIR / "button-2.png"
 
 def get_font(size):
@@ -85,7 +86,9 @@ def generate_image():
         draw_bar(draw, 8, y + 12, bar_w, bar_h, pct, get_color(pct))
         y += row_h
     
-    img.save(OUTPUT_PATH, 'PNG')
+    tmp = OUTPUT_PATH.with_suffix('.png.tmp')
+    img.save(tmp, 'PNG')
+    tmp.replace(OUTPUT_PATH)  # atomic: daemon never sees a half-written file
 
 if __name__ == "__main__":
     generate_image()

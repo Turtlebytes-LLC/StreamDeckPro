@@ -91,6 +91,21 @@ do_deps() {
     fi
 }
 
+do_mcp() {
+    step "Installing MCP server dependency (mcp SDK)"
+    if python3 -c "import mcp" >/dev/null 2>&1; then
+        pass "mcp already importable"
+        return 0
+    fi
+    info "Running: python3 -m pip install --user mcp"
+    if python3 -m pip install --user mcp; then
+        pass "mcp installed - see docs/MCP.md to wire it into your AI client"
+    else
+        fail "pip install failed - on externally-managed Python try: python3 -m pip install --user --break-system-packages mcp"
+        return 1
+    fi
+}
+
 do_udev() {
     step "Installing USB udev rules (requires sudo)"
     if [ "$(id -u)" -ne 0 ]; then
@@ -166,7 +181,7 @@ do_listeners() {
     step "Installing status-listener units"
     mkdir -p "$SYSTEMD_USER_DIR"
 
-    sed "s#/home/[^ ]*/listeners/status-listener.sh#$SCRIPT_DIR/listeners/status-listener.sh#" \
+    sed "s#@SDP_HOME@#$SCRIPT_DIR#g" \
         "$SCRIPT_DIR/listeners/streamdeck-listener@.service" > "$LISTENER_TEMPLATE"
     pass "installed $LISTENER_TEMPLATE"
 
@@ -378,6 +393,7 @@ Subcommands:
   all         run deps, udev, autostart, listeners (use --yes for non-interactive)
   uninstall   remove autostart, listeners, and legacy units
   doctor      diagnose the setup without changing anything
+  mcp         install the MCP server dependency for AI-driven config (see docs/MCP.md)
   profile     manage layout profiles: profile [list|create <name>|use <name>|export <name>|import <file>]
   help        show this message
 EOF
@@ -403,6 +419,7 @@ case "$CMD" in
     all)         do_deps; do_udev; do_autostart; do_listeners ;;
     uninstall)   do_uninstall ;;
     doctor)      do_doctor ;;
+    mcp)         do_mcp ;;
     profile)     shift; do_profile "$@" ;;
     help|-h|--help) show_help ;;
     *) echo "Unknown subcommand: $CMD" >&2; show_help; exit 1 ;;

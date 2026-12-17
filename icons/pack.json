@@ -1,0 +1,8 @@
+{
+  "name": "builtin",
+  "display_name": "Built-in Icons",
+  "version": "1.0.0",
+  "author": "StreamDeckPro",
+  "license": "MIT",
+  "description": "The default StreamDeckPro icon set (apps, brand, dev, media, system, and more)."
+}

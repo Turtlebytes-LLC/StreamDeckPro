@@ -150,3 +150,52 @@ def test_profile_change_clears_file_mtimes(tmp_path):
 def test_plain_config_skips_profile_check(watcher):
     # watcher fixture uses a bare SimpleNamespace (no active_profile_name)
     assert watcher.check_profile_change() is False
+
+
+# --- targeted redraw ---------------------------------------------------------
+
+def test_changed_targets_names_only_what_changed(watcher):
+    (watcher.buttons / "button-2.png").write_bytes(b"")
+    (watcher.touch / "touch-4.png").write_bytes(b"")
+    watcher.last_reload_check = 0
+    watcher.check_for_file_changes()
+    assert watcher.changed_targets == {"button-2", "touch-4"}
+
+    watcher.last_reload_check = 0
+    watcher.check_for_file_changes()
+    assert watcher.changed_targets == set()
+
+
+def test_reload_displays_passes_changed_targets(watcher):
+    seen = []
+    watcher.redraw = seen.append
+    (watcher.buttons / "button-3-position.txt").write_text("top")
+    watcher.last_reload_check = 0
+    watcher.check_for_file_changes()
+    watcher.reload_displays()
+    assert seen == [{"button-3"}]
+
+
+def test_swipe_changes_refresh_only_their_zone(watcher):
+    for ext in ['sh', 'txt']:
+        path = watcher.touch / f'touch-3-swipe-left.{ext}'
+        path.write_text('custom')
+        watcher.last_reload_check = 0
+        assert watcher.check_for_file_changes()
+        assert watcher.changed_targets == {'touch-3'}
+        path.unlink()
+        watcher.last_reload_check = 0
+        assert watcher.check_for_file_changes()
+        assert watcher.changed_targets == {'touch-3'}
+
+
+def test_link_change_refreshes_even_if_page_stays_active(tmp_path):
+    w, redraws, root = _profile_watcher(tmp_path)
+    (root / '.profile').write_text('work')
+    w.check_profile_change()
+    link = root / 'profiles/work/.link-buttons'
+    link.write_text('default')
+    assert w.check_profile_change()
+    link.unlink()
+    assert w.check_profile_change()
+    assert len(redraws) == 2

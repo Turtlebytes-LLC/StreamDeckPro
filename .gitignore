@@ -15,8 +15,11 @@ logs/
 .pytest_cache/
 
 # Downloaded icons (user downloads separately)
-icons/
-!icons/.gitkeep
+/icons/*
+!/icons/pack.json
+!/icons/starter/
+/icons/starter/*
+!/icons/starter/*.svg
 
 # User's custom scripts and images (they should create their own)
 buttons/*.sh
@@ -69,3 +72,24 @@ docs/archive/
 
 # Configurator runtime lock
 .configurator.lock
+
+# Local page order, gestures and application bindings
+.deck-pages.json
+.control-backups/
+.link-*
+.deck-effects.json
+.deck-status.json
+
+# Per-machine controls, recordings and sync metadata
+/.autostart
+/.brightness
+/.profile
+/.mcp.json
+/profiles/
+/macros/
+*.sdpack
+@eaDir/
+
+# Local agent instructions
+/AGENTS.md
+/CLAUDE.md

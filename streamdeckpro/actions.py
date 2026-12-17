@@ -3,6 +3,8 @@
 import os
 import logging
 import subprocess
+import sys
+from pathlib import Path
 
 from .config import SDP_HOME
 
@@ -22,9 +24,16 @@ notify-send "Stream Deck" "{action_description}" -t 2000
 """
 
     script_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(script_path, 'w') as f:
+    with open(script_path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(template)
     os.chmod(script_path, 0o755)
+
+
+def script_command(script_path):
+    if sys.platform != "win32":
+        return [str(script_path)]
+    bash = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
+    return [os.environ.get("SDP_BASH", str(bash)), script_path.as_posix()]
 
 
 def execute_script(script_path, action_description=None):
@@ -45,12 +54,18 @@ def execute_script(script_path, action_description=None):
 
     env = dict(os.environ)
     env["SDP_HOME"] = str(SDP_HOME)
+    from . import config
+    from .profiles import ProfileManager
+    paths = ProfileManager(config)
+    for group, directory in [('BUTTONS', paths.BUTTONS_DIR), ('TOUCH', paths.TOUCH_DIR), ('DIALS', paths.DIALS_DIR)]:
+        env[f'SDP_{group}_DIR'] = str(directory)
+    for secret in ('SDP_HA_TOKEN', 'SDP_TODIZZLE_TOKEN'):
+        env.pop(secret, None)
 
     try:
         subprocess.Popen(
-            [str(script_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            script_command(script_path),
+            stdin=subprocess.DEVNULL,  # stdout/stderr inherit: script output lands in the journal
             start_new_session=True,
             env=env,
         )

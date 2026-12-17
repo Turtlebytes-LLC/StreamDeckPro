@@ -154,7 +154,9 @@ def main(argv=None):
     elif args.kind == "cpu":
         generate_cpu(args.value, draw)
 
-    img.save(args.out, 'PNG', optimize=True)
+    tmp = args.out + '.tmp'
+    img.save(tmp, 'PNG', optimize=True)
+    os.replace(tmp, args.out)  # atomic: daemon never sees a half-written file
     return 0
 
 

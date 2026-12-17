@@ -1,0 +1,17 @@
+{
+  "notify-send": "Notify",
+  "firefox": "Firefox",
+  "konsole": "Terminal",
+  "google-chrome --profile-directory=\"Default\"": "Chrome",
+  "google-chrome": "Chrome",
+  "playerctl previous": "Previous",
+  "playerctl next": "Next",
+  "playerctl stop": "Stop",
+  "playerctl play-pause": "Play/pause",
+  "dolphin": "Files",
+  "docker-compose up": "Docker up",
+  "docker-compose down": "Docker off",
+  "shutdown -h now": "Shut down",
+  "systemctl suspend": "Suspend",
+  "xdotool key alt+Tab": "Switch apps"
+}

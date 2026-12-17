@@ -10,6 +10,7 @@ Usage:
 """
 
 import subprocess
+import os
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,7 +22,7 @@ SITES = [
 ]
 
 BUTTON_SIZE = (120, 120)
-SCRIPT_DIR = Path(__file__).parent
+SCRIPT_DIR = Path(os.environ.get("SDP_BUTTONS_DIR", Path(__file__).parent))
 OUTPUT_PATH = SCRIPT_DIR / "button-1.png"
 
 def check_site(domain, timeout=2):
@@ -83,7 +84,9 @@ def generate_image():
         label = f"{name[:8]} {ping_text}" if ping_text else name[:8]
         draw.text((20, y), label, fill=text_color, font=site_font)
     
-    img.save(OUTPUT_PATH, 'PNG')
+    tmp = OUTPUT_PATH.with_suffix('.png.tmp')
+    img.save(tmp, 'PNG')
+    tmp.replace(OUTPUT_PATH)  # atomic: daemon never sees a half-written file
     print(f"Generated: {OUTPUT_PATH}")
 
 if __name__ == "__main__":

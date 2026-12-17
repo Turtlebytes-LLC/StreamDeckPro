@@ -11,6 +11,7 @@ class FileWatcher:
         self.redraw = redraw
 
         self.file_mtimes = {}
+        self.changed_targets = set()  # e.g. {'button-2', 'touch-4'} from the last check
         self.last_reload_check = 0
         self.reload_check_interval = 0.5
 
@@ -36,37 +37,46 @@ class FileWatcher:
         button_count = profile['buttons'] if profile else 8
         for i in range(1, button_count + 1):
             for ext in ['.png', '.jpg', '.jpeg', '.svg', '.txt']:
-                files_to_check.append(buttons_dir / f"button-{i}{ext}")
-            files_to_check.append(buttons_dir / f"button-{i}-position.txt")
-            files_to_check.append(buttons_dir / f"button-{i}-fontsize.txt")
+                files_to_check.append((buttons_dir / f"button-{i}{ext}", f"button-{i}"))
+            files_to_check.append((buttons_dir / f"button-{i}-position.txt", f"button-{i}"))
+            files_to_check.append((buttons_dir / f"button-{i}-fontsize.txt", f"button-{i}"))
 
         if profile and profile.get('touchscreen'):
+            if hasattr(self.config, 'SDP_HOME'):
+                files_to_check.append((self.config.SDP_HOME / '.deck-pages.json', 'touch-1'))
             zone_count = profile['touchscreen'].get('zones', 4)
             for i in range(1, zone_count + 1):
                 for ext in ['.png', '.jpg', '.jpeg', '.svg', '.txt']:
-                    files_to_check.append(touch_dir / f"touch-{i}{ext}")
-                files_to_check.append(touch_dir / f"touch-{i}-position.txt")
-                files_to_check.append(touch_dir / f"touch-{i}-fontsize.txt")
+                    files_to_check.append((touch_dir / f"touch-{i}{ext}", f"touch-{i}"))
+                for direction in ('left', 'right', 'up', 'down'):
+                    for ext in ('sh', 'txt'):
+                        files_to_check.append((touch_dir / f"touch-{i}-swipe-{direction}.{ext}", f"touch-{i}"))
+                files_to_check.append((touch_dir / f"touch-{i}-position.txt", f"touch-{i}"))
+                files_to_check.append((touch_dir / f"touch-{i}-fontsize.txt", f"touch-{i}"))
 
         changed = False
-        for file_path in files_to_check:
+        self.changed_targets = set()
+        for file_path, target in files_to_check:
             if file_path.exists():
                 try:
                     mtime = file_path.stat().st_mtime
                     if str(file_path) not in self.file_mtimes:
-                        logging.info(f"New file detected: {file_path.name}")
+                        logging.debug(f"New file detected: {file_path.name}")
                         self.file_mtimes[str(file_path)] = mtime
+                        self.changed_targets.add(target)
                         changed = True
                     elif self.file_mtimes[str(file_path)] != mtime:
-                        logging.info(f"File modified: {file_path.name}")
+                        logging.debug(f"File modified: {file_path.name}")
                         self.file_mtimes[str(file_path)] = mtime
+                        self.changed_targets.add(target)
                         changed = True
                 except Exception as e:
                     logging.debug(f"Error checking {file_path}: {e}")
             else:
                 if str(file_path) in self.file_mtimes:
-                    logging.info(f"File deleted: {file_path.name}")
+                    logging.debug(f"File deleted: {file_path.name}")
                     del self.file_mtimes[str(file_path)]
+                    self.changed_targets.add(target)
                     changed = True
 
         return changed
@@ -116,6 +126,7 @@ class FileWatcher:
         profile_file = self.config.PROFILE_FILE
         mtime = profile_file.stat().st_mtime if profile_file.exists() else 0
 
+        mtime = (mtime, self.config.BUTTONS_DIR, self.config.DIALS_DIR, self.config.TOUCH_DIR)
         if self.last_profile_name is None:
             self.last_profile_name = active
             self.last_profile_mtime = mtime
@@ -132,8 +143,7 @@ class FileWatcher:
         return False
 
     def reload_displays(self):
-        """Reload all button and touchscreen displays via the redraw callback."""
-        logging.info("Reloading displays with updated images and labels...")
+        """Redraw only the targets whose files changed in the last check."""
+        logging.debug(f"Reloading: {sorted(self.changed_targets)}")
         if self.redraw:
-            self.redraw()
-        logging.info("Displays reloaded")
+            self.redraw(self.changed_targets)

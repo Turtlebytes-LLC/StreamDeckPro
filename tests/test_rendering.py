@@ -86,3 +86,28 @@ def test_touchscreen_has_dividers(tmp_path):
     # darker than the middle of a zone.
     assert col_mean(200) < col_mean(100)
     assert col_mean(400) < col_mean(300)
+
+
+def test_swipe_hints_follow_script(tmp_path):
+    script = tmp_path / 'touch-2-swipe-down.sh'
+    script.write_text('#!/bin/bash\nplayerctl play-pause\n')
+    assert rendering.swipe_label(script) == 'Play/pause'
+    script.write_text('# Swipe: Lights\ncustom-command\n')
+    assert rendering.swipe_label(script) == 'Lights'
+    script.unlink()
+    assert not rendering.swipe_label(script)
+
+
+def test_text_only_keys_show_label_without_placeholder_number(tmp_path):
+    for num in (1, 2):
+        (tmp_path / f'button-{num}.txt').write_text('GitHub PRs')
+    assert (rendering.render_button(1, tmp_path, BUTTON_SIZE).tobytes() ==
+            rendering.render_button(2, tmp_path, BUTTON_SIZE).tobytes())
+
+
+def test_caption_override_requires_action(tmp_path):
+    script = tmp_path / 'touch-1-swipe-left.sh'
+    script.with_suffix('.txt').write_text('Music')
+    assert not rendering.swipe_label(script)
+    script.write_text('music-player')
+    assert rendering.swipe_label(script) == 'Music'

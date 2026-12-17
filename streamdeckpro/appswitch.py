@@ -1,27 +1,16 @@
-"""Optional app-aware profile switcher (opt-in sidecar).
+"""Focus-based page switching, on a daemon worker or via standalone CLI.
 
-Polls the focused window class and switches the active profile to match a
-user mapping. Runs as a standalone process, NOT inside the daemon loop, so a
-flaky window-manager query can never stall the deck:
-
-    python -m streamdeckpro.appswitch [--config app-profiles.conf] [--interval 1.0]
-
-Mapping file (app-profiles.conf), one rule per line:
-
-    # window_class = profile
-    firefox   = web
-    code      = dev
-
-Detection tries Hyprland (hyprctl) first, then X11 (xdotool). The pure mapping
-logic (load_mapping / resolve_profile / decide_switch) has no dependency on a
-window manager and is unit tested; detection is monkeypatched in tests.
+The configurator stores rules in .deck-pages.json. The optional CLI reads
+window_class = profile lines from app-profiles.conf.
 """
 
+import argparse
+import logging
+import os
+import subprocess
 import sys
 import time
-import logging
-import argparse
-import subprocess
+from pathlib import Path
 
 from . import config
 
@@ -47,7 +36,7 @@ def load_mapping(path):
 def _run(argv):
     """Run a command, return stripped stdout or None on any failure."""
     try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=1.0)
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=4.0 if argv[0] == "/usr/bin/python3" else 1.0)
         if out.returncode == 0:
             return out.stdout.strip()
     except Exception as e:
@@ -56,7 +45,44 @@ def _run(argv):
 
 
 def detect_window_class():
-    """Best-effort focused-window class: Hyprland, then X11. None if unknown."""
+    """Return the focused application identifier, or None when unavailable."""
+    if sys.platform == "darwin":
+        return _run(["osascript", "-e", 'tell application "System Events" to get name of '
+                     'first application process whose frontmost is true'])
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.WinDLL("user32")
+        kernel = ctypes.WinDLL("kernel32")
+        user.GetForegroundWindow.restype = wintypes.HWND
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(wintypes.HWND(user.GetForegroundWindow()), ctypes.byref(pid))
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, buf, ctypes.byref(size)):
+                return Path(buf.value).stem
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+        return None
+    # Plasma Wayland cannot see native windows through X11.
+    helper = Path.home() / "scripts" / "kwin-window"
+    if os.getenv("WAYLAND_DISPLAY") and "KDE" in os.getenv("XDG_CURRENT_DESKTOP", ""):
+        cls = _run(["kdotool", "getactivewindow", "getwindowclassname"])
+        if cls or not helper.is_file():
+            return cls
+        command = ["/usr/bin/python3", str(helper)]
+        active = _run(command + ["active"])
+        if active:
+            for row in (_run(command + ["list"]) or "").splitlines():
+                fields = row.split("\t", 2)
+                if len(fields) >= 2 and fields[0] == active:
+                    return fields[1]
+        return None
     # Hyprland: "class: firefox" line from `hyprctl activewindow`
     hypr = _run(["hyprctl", "activewindow"])
     if hypr:
@@ -66,7 +92,13 @@ def detect_window_class():
                 cls = line.split(":", 1)[1].strip()
                 if cls:
                     return cls
-    # X11
+    # Some xdotool builds lack getwindowclassname.
+    root = _run(["xprop", "-root", "_NET_ACTIVE_WINDOW"])
+    if root and "0x" in root:
+        window = root.split()[-1]
+        props = _run(["xprop", "-id", window, "WM_CLASS"])
+        if props and '"' in props:
+            return props.split('"')[-2]
     x11 = _run(["xdotool", "getactivewindow", "getwindowclassname"])
     if x11:
         return x11.strip()
@@ -94,6 +126,62 @@ def decide_switch(window_class, mapping, current_profile):
     return target
 
 
+class FocusTracker:
+    def __init__(self):
+        self.last = None
+        self.origin = None
+        self.automatic = None
+
+    def poll(self, mapping, current, manual=False):
+        if manual or current != self.automatic:
+            self.origin = self.automatic = None
+        window = detect_window_class()
+        if not window or window.lower() == 'streamdeckpro-macro':
+            return None
+        target = resolve_profile(window, mapping)
+        state = (window.lower(), target)
+        if self.last == state:
+            return None
+        self.last = state
+        if not target:
+            target = self.origin
+            self.origin = self.automatic = None
+        elif target != current:
+            self.origin = self.origin or current
+            self.automatic = target
+        return target if target != current else None
+
+
+def watch_pages(paths, running):
+    """Poll off the input thread, and only query the desktop with rules enabled."""
+    tracker = FocusTracker()
+    stamp = None
+
+    def revision():
+        try:
+            return paths.PROFILE_FILE.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    while running():
+        try:
+            mapping = paths.page_settings().get('apps') or {}
+            if mapping or tracker.origin:
+                before = revision()
+                target = tracker.poll(mapping, paths.active_profile_name(), manual=stamp != before)
+                if before != revision():
+                    # A manual selection made during a slow desktop query wins.
+                    tracker.origin = tracker.automatic = None
+                elif target and target in paths.list_profiles():
+                    paths.PROFILE_FILE.write_text(target)
+                stamp = revision()
+            else:
+                tracker.last = None
+        except Exception as exc:
+            logging.debug("Page switching unavailable: %s", exc)
+        time.sleep(1)
+
+
 def _write_profile(name):
     config.PROFILE_FILE.write_text(name)
 
@@ -113,9 +201,10 @@ def run(config_path, interval):
         logging.error(f"No mappings loaded from {config_path}; nothing to do.")
         return 1
     logging.info(f"App-switcher watching {len(mapping)} rules every {interval}s")
+    tracker = FocusTracker()
     while True:
         try:
-            target = decide_switch(detect_window_class(), mapping, _current_profile())
+            target = tracker.poll(mapping, _current_profile())
             if target:
                 logging.info(f"Focus -> profile '{target}'")
                 _write_profile(target)

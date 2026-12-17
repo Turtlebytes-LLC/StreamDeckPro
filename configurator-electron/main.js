@@ -1,8 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs').promises;
 const fsSync = require('fs');
-const { exec } = require('child_process');
+const { exec, spawn, execFile } = require('child_process');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
 const os = require('os');
@@ -13,8 +13,15 @@ const EXAMPLES_DIR = path.join(STREAMDECK_DIR, 'examples');
 const ICONS_DIR = path.join(STREAMDECK_DIR, 'icons');
 const PROFILES_DIR = path.join(STREAMDECK_DIR, 'profiles');
 const PROFILE_FILE = path.join(STREAMDECK_DIR, '.profile');
+const BASH = process.platform === 'win32'
+  ? (process.env.SDP_BASH || path.join(process.env.ProgramFiles || 'C:/Program Files', 'Git', 'bin', 'bash.exe'))
+  : '/bin/bash';
+const LOG_FILE = path.join(STREAMDECK_DIR, 'logs', 'daemon.log');
 
 let mainWindow;
+let tray = null;
+let isQuiting = false;
+let trayTimer = null;
 
 const gotTheLock = app.requestSingleInstanceLock();
 
@@ -39,26 +46,141 @@ if (!gotTheLock) {
         nodeIntegration: false
       },
       backgroundColor: '#2b2b2b',
-      title: 'Stream Deck Configurator'
+      title: 'Stream Deck Configurator',
+      frame: true,            // native OS window borders + title bar
+      autoHideMenuBar: true   // hide the menu strip without going frameless
     });
 
     mainWindow.setMenu(null);
     mainWindow.loadFile('index-v2.html');
+
+    // Closing the window hides it to the tray; quit only via the tray menu.
+    mainWindow.on('close', (event) => {
+      if (!isQuiting) {
+        event.preventDefault();
+        mainWindow.hide();
+      }
+    });
   }
 
-  app.whenReady().then(createWindow);
-
-  app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-      app.quit();
+  function showWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+      return;
     }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+
+  app.whenReady().then(() => {
+    createWindow();
+    createTray();
   });
+
+  // Keep running in the tray when the window is closed.
+  app.on('window-all-closed', () => {});
+
+  app.on('before-quit', () => { isQuiting = true; });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
+}
+
+// --- System tray ------------------------------------------------------------
+// A resident tray: quick access to the configurator, a live list of the last
+// actions the daemon fired (parsed from its log), a profile switcher, and quit.
+
+function prettifyAction(scriptName) {
+  return scriptName
+    .replace(/\.sh$/, '')
+    .split('-')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+async function readRecentActions(limit = 8) {
+  try {
+    const stat = await fs.stat(LOG_FILE);
+    const readBytes = Math.min(stat.size, 65536);
+    const fh = await fs.open(LOG_FILE, 'r');
+    const buf = Buffer.alloc(readBytes);
+    await fh.read(buf, 0, readBytes, stat.size - readBytes);
+    await fh.close();
+
+    const actions = [];
+    for (const line of buf.toString('utf8').split('\n')) {
+      // e.g. "2026-07-13 14:10:07,628 INFO root: ACTION: button-2.sh"
+      const m = line.match(/^\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d),\d+ .*ACTION: (\S+\.sh)/);
+      if (m) actions.push({ time: m[1], name: prettifyAction(m[2]) });
+    }
+    return actions.slice(-limit).reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function buildTrayMenu() {
+  const [actions, profiles, active] = await Promise.all([
+    readRecentActions(),
+    listProfileNames(),
+    readActiveProfile()
+  ]);
+
+  const actionItems = actions.length
+    ? actions.map((a) => ({ label: `${a.time}  ${a.name}`, enabled: false }))
+    : [{ label: 'No recent actions', enabled: false }];
+
+  const profileItems = profiles.map((name) => ({
+    label: name,
+    type: 'radio',
+    checked: name === active,
+    click: () => setActiveProfileFromTray(name)
+  }));
+
+  return Menu.buildFromTemplate([
+    { label: 'Stream Deck Pro', enabled: false },
+    { type: 'separator' },
+    { label: 'Open Configurator', click: showWindow },
+    { type: 'separator' },
+    { label: 'Recent Actions', enabled: false },
+    ...actionItems,
+    { type: 'separator' },
+    { label: 'Profile', submenu: profileItems },
+    { label: 'Restart Daemon', visible: process.platform === 'linux', click: () => execAsync('systemctl --user restart streamdeck').catch(() => {}) },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { isQuiting = true; app.quit(); } }
+  ]);
+}
+
+async function updateTray() {
+  if (!tray || tray.isDestroyed()) return;
+  try {
+    tray.setContextMenu(await buildTrayMenu());
+  } catch { /* transient fs/log read errors are non-fatal */ }
+}
+
+async function setActiveProfileFromTray(name) {
+  try {
+    await fs.writeFile(PROFILE_FILE, name);  // daemon hot-reloads on .profile change
+  } catch { /* ignore */ }
+  updateTray();
+}
+
+function createTray() {
+  const iconPath = path.join(__dirname, 'assets', 'tray-icon.png');
+  const image = nativeImage.createFromPath(iconPath);
+  tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image);
+  tray.setToolTip('Stream Deck Pro');
+  tray.on('click', showWindow);
+  updateTray();
+
+  // Refresh the recent-actions list + active profile while resident.
+  trayTimer = setInterval(updateTray, 4000);
+  app.on('before-quit', () => { if (trayTimer) clearInterval(trayTimer); });
 }
 
 // IPC Handlers
@@ -140,6 +262,51 @@ ipcMain.handle('list-directory-recursive', async (event, dirPath) => {
   }
 });
 
+// Only return the focused application identifier. Never expose window titles.
+ipcMain.handle('focused-app', async () => {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  try {
+    const { stdout } = await promisify(execFile)(python, [
+      '-c', 'from streamdeckpro.appswitch import detect_window_class; print(detect_window_class() or "")'
+    ], { cwd: STREAMDECK_DIR, timeout: 10000 });
+    return stdout.trim();
+  } catch (error) {
+    console.warn('App detection failed', error.message);
+    return '';
+  }
+});
+
+ipcMain.handle('badge-auth', (event, request) => new Promise(resolve => {
+  if (event.senderFrame !== mainWindow.webContents.mainFrame || process.platform !== 'linux') {
+    return resolve({ success: false, message: 'Keyring' });
+  }
+  const child = execFile('python3', ['-c', 'from streamdeckpro.badge_auth import main; main()'],
+    { cwd: STREAMDECK_DIR, timeout: 30000 }, (error, stdout) => {
+      try {
+        if (error) throw error;
+        resolve(JSON.parse(stdout));
+      } catch {
+        resolve({ success: false, message: 'Keyring' });
+      }
+    });
+  child.stdin.on('error', () => resolve({ success: false, message: 'Keyring' }));
+  child.stdin.end(JSON.stringify(request));
+}));
+
+async function pageControls(request) {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  try {
+    const { stdout } = await promisify(execFile)(python, [
+      '-m', 'streamdeckpro.page_controls', JSON.stringify(request)
+    ], { cwd: STREAMDECK_DIR, timeout: 30000 });
+    return JSON.parse(stdout);
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
+ipcMain.handle('page-controls', (_, request) => pageControls(request));
+
 // Get directories
 ipcMain.handle('get-directories', async () => {
   // Element dirs follow the active profile so the configurator always edits
@@ -148,12 +315,15 @@ ipcMain.handle('get-directories', async () => {
   const root = active === 'default' ? STREAMDECK_DIR : path.join(PROFILES_DIR, active);
   const useRoot = fsSync.existsSync(root) ? root : STREAMDECK_DIR;
   return {
+    platform: process.platform,
+    home: os.homedir(),
     streamdeck: STREAMDECK_DIR,
     buttons: path.join(useRoot, 'buttons'),
     dials: path.join(useRoot, 'dials'),
     touch: path.join(useRoot, 'touchscreen'),
     examples: EXAMPLES_DIR,
     icons: ICONS_DIR,
+    ...(active === "default" ? {} : await pageControls({ page: active })),
     profile: active
   };
 });
@@ -163,7 +333,7 @@ ipcMain.handle('get-directories', async () => {
 // profiles live under profiles/<name>/. The active profile is named in
 // .profile; the daemon hot-reloads on change. Filesystem is the only contract.
 
-const PROFILE_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const PROFILE_NAME_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
 
 async function readActiveProfile() {
   try {
@@ -174,15 +344,20 @@ async function readActiveProfile() {
   }
 }
 
+// ['default', ...named profiles...] sorted, default always first.
+async function listProfileNames() {
+  const names = ['default'];
+  try {
+    const entries = await fs.readdir(PROFILES_DIR, { withFileTypes: true });
+    for (const e of entries) if (e.isDirectory()) names.push(e.name);
+  } catch { /* profiles/ may not exist yet */ }
+  names.sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
+  return names;
+}
+
 ipcMain.handle('list-profiles', async () => {
   try {
-    const names = ['default'];
-    try {
-      const entries = await fs.readdir(PROFILES_DIR, { withFileTypes: true });
-      for (const e of entries) if (e.isDirectory()) names.push(e.name);
-    } catch { /* profiles/ may not exist yet */ }
-    names.sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
-    return { success: true, active: await readActiveProfile(), profiles: names };
+    return { success: true, active: await readActiveProfile(), profiles: await listProfileNames() };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -195,6 +370,7 @@ ipcMain.handle('create-profile', async (event, name) => {
     for (const sub of ['buttons', 'dials', 'touchscreen']) {
       await fs.mkdir(path.join(PROFILES_DIR, name, sub), { recursive: true });
     }
+    updateTray();
     return { success: true };
   } catch (error) {
     return { success: false, error: error.message };
@@ -208,6 +384,7 @@ ipcMain.handle('switch-profile', async (event, name) => {
   }
   try {
     await fs.writeFile(PROFILE_FILE, name);
+    updateTray();
     return { success: true, active: name };
   } catch (error) {
     return { success: false, error: error.message };
@@ -218,9 +395,18 @@ ipcMain.handle('delete-profile', async (event, name) => {
   if (!PROFILE_NAME_RE.test(name || '')) return { success: false, error: 'Invalid name' };
   if (name === 'default') return { success: false, error: "Cannot delete the default layout" };
   try {
+    for (const page of await listProfileNames()) {
+      if (page === name || page === 'default') continue;
+      for (const group of ['buttons', 'touchscreen', 'dials']) {
+        const marker = path.join(PROFILES_DIR, page, '.link-' + group);
+        if (fsSync.existsSync(marker) && (await fs.readFile(marker, 'utf8')).trim() === name)
+          return { success: false, error: 'Unlock ' + group + ' on ' + page + ' first.' };
+      }
+    }
     await fs.rm(path.join(PROFILES_DIR, name), { recursive: true, force: true });
     // If the deleted profile was active, fall back to default.
     if (await readActiveProfile() === name) await fs.writeFile(PROFILE_FILE, 'default');
+    updateTray();
     return { success: true };
   } catch (error) {
     return { success: false, error: error.message };
@@ -247,6 +433,115 @@ ipcMain.handle('exec-command', async (event, command) => {
   } catch (error) {
     return { success: false, error: error.message };
   }
+});
+
+// --- Script editor: lint + run ----------------------------------------------
+// Syntax detection uses `bash -n` (always available) and layers shellcheck
+// diagnostics on top when it's installed. Run streams stdout/stderr live.
+
+function spawnWithStdin(cmd, args, input) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let proc;
+    try {
+      proc = spawn(cmd, args);
+    } catch (e) {
+      resolve({ code: -1, stdout, stderr: String(e), failed: true });
+      return;
+    }
+    proc.on('error', (e) => resolve({ code: -1, stdout, stderr: String(e), failed: true }));
+    proc.stdout.on('data', (d) => { stdout += d; });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('close', (code) => resolve({ code, stdout, stderr }));
+    proc.stdin.on('error', () => {}); // guard EPIPE if the tool exits early
+    proc.stdin.write(input);
+    proc.stdin.end();
+  });
+}
+
+let shellcheckAvailable = null;
+async function hasShellcheck() {
+  if (shellcheckAvailable === null) {
+    try { await execAsync('command -v shellcheck'); shellcheckAvailable = true; }
+    catch { shellcheckAvailable = false; }
+  }
+  return shellcheckAvailable;
+}
+
+ipcMain.handle('lint-script', async (event, content) => {
+  const diagnostics = [];
+
+  // 1. Real syntax errors via bash -n (parse-only, no execution).
+  const bn = await spawnWithStdin(BASH, ['-n'], content);
+  if (bn.code !== 0 && bn.stderr) {
+    for (const line of bn.stderr.split('\n')) {
+      const m = line.match(/line (\d+):\s*(.*)/);
+      if (m) diagnostics.push({ line: +m[1], col: 1, severity: 'error', message: m[2].trim(), source: 'bash' });
+    }
+  }
+
+  // 2. Deeper linting via shellcheck when present.
+  const shellcheck = await hasShellcheck();
+  if (shellcheck) {
+    const sc = await spawnWithStdin('shellcheck', ['-f', 'json', '-s', 'bash', '-'], content);
+    try {
+      for (const c of JSON.parse(sc.stdout || '[]')) {
+        diagnostics.push({
+          line: c.line, col: c.column, endLine: c.endLine, endCol: c.endColumn,
+          severity: c.level === 'error' ? 'error' : 'warning',
+          message: `${c.message} (SC${c.code})`, source: 'shellcheck'
+        });
+      }
+    } catch { /* malformed json - ignore */ }
+  }
+
+  return { success: true, shellcheck, diagnostics };
+});
+
+let runningScript = null;
+
+ipcMain.handle('run-script', async (event, scriptPath) => {
+  if (runningScript) {
+    try { process.kill(process.platform === 'win32' ? runningScript.pid : -runningScript.pid, 'SIGTERM'); } catch { /* already gone */ }
+    runningScript = null;
+  }
+
+  const send = (stream, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('script-output', { stream, ...payload });
+    }
+  };
+
+  return new Promise((resolve) => {
+    let proc;
+    try {
+      proc = spawn(BASH, [scriptPath], {
+        cwd: path.dirname(scriptPath),
+        detached: true, // own process group so Stop kills backgrounded children too
+        env: { ...process.env, SDP_HOME: STREAMDECK_DIR }
+      });
+    } catch (e) {
+      resolve({ success: false, error: String(e) });
+      return;
+    }
+    runningScript = proc;
+    proc.stdout.on('data', (d) => send('stdout', { data: d.toString() }));
+    proc.stderr.on('data', (d) => send('stderr', { data: d.toString() }));
+    proc.on('error', (e) => send('stderr', { data: `Failed to run: ${e.message}\n` }));
+    proc.on('close', (code) => {
+      runningScript = null;
+      send('exit', { code });
+      resolve({ success: true, code });
+    });
+  });
+});
+
+ipcMain.handle('stop-script', async () => {
+  if (!runningScript) return { success: false };
+  try { process.kill(process.platform === 'win32' ? runningScript.pid : -runningScript.pid, 'SIGTERM'); } catch { /* already gone */ }
+  runningScript = null;
+  return { success: true };
 });
 
 // Make file executable

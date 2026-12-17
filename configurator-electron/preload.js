@@ -15,9 +15,12 @@ contextBridge.exposeInMainWorld('api', {
   getFileStats: (filePath) => ipcRenderer.invoke('get-file-stats', filePath),
 
   // Directory paths
+  badgeAuth: request => ipcRenderer.invoke('badge-auth', request),
+  pageControls: request => ipcRenderer.invoke('page-controls', request),
   getDirectories: () => ipcRenderer.invoke('get-directories'),
 
   // Profiles
+  focusedApp: () => ipcRenderer.invoke('focused-app'),
   listProfiles: () => ipcRenderer.invoke('list-profiles'),
   createProfile: (name) => ipcRenderer.invoke('create-profile', name),
   switchProfile: (name) => ipcRenderer.invoke('switch-profile', name),
@@ -33,6 +36,15 @@ contextBridge.exposeInMainWorld('api', {
   restartDaemon: () => ipcRenderer.invoke('restart-daemon'),
   checkAutostart: () => ipcRenderer.invoke('check-autostart'),
   toggleAutostart: (enable) => ipcRenderer.invoke('toggle-autostart', enable),
+
+  // Script editor: lint + run
+  lintScript: (content) => ipcRenderer.invoke('lint-script', content),
+  runScript: (scriptPath) => ipcRenderer.invoke('run-script', scriptPath),
+  stopScript: () => ipcRenderer.invoke('stop-script'),
+  onScriptOutput: (callback) => {
+    ipcRenderer.removeAllListeners('script-output');
+    ipcRenderer.on('script-output', (event, data) => callback(data));
+  },
 
   // Window operations
   closeWindow: () => ipcRenderer.invoke('close-window'),
